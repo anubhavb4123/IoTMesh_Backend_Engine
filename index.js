@@ -2,7 +2,7 @@
 //  IoTMesh — Render Backend (Node.js)
 //  Reads Firebase alert flags → sends Telegram to all subscribers
 // ================================================================
-
+console.log("🚀 IoTMesh backend starting...");
 const admin = require("firebase-admin");
 const axios = require("axios");
 const http  = require("http");
