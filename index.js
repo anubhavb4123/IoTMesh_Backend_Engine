@@ -125,7 +125,7 @@ function watchAlerts() {
     } catch (e) {
       console.error("❌ Firebase read error:", e.message);
     }
-  }, 3000); // every 3 seconds
+  }, 5000); // every 5 seconds
 }
 
 // ── Keep server alive (Render requirement) ────────────────────
