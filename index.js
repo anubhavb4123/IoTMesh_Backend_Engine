@@ -98,28 +98,34 @@ async function alertAll(type, value, timestamp) {
 function watchAlerts() {
   const ref = db.ref("/home/room1/alerts/flags");
 
-  ref.on("value", async (snap) => {
-    const data = snap.val();
-    if (!data) return;
+  console.log("👂 Polling /home/room1/alerts/flags every 3 sec");
 
-    console.log("🔥 Firebase Update:", data);
+  setInterval(async () => {
+    try {
+      const snap = await ref.get();
+      const data = snap.val();
+      if (!data) return;
 
-    for (const type in data) {
-      const alert = data[type];
+      console.log("🔄 Checking Firebase:", data);
 
-      if (alert.active === true && !sentState[type]) {
-        sentState[type] = true;
-        await alertAll(type, alert.value, alert.timestamp);
+      for (const type in data) {
+        const alert = data[type];
+
+        if (alert.active === true && !sentState[type]) {
+          sentState[type] = true;
+          await alertAll(type, alert.value, alert.timestamp);
+        }
+
+        if (alert.active === false && sentState[type]) {
+          sentState[type] = false;
+          console.log(`✅ Cleared: ${type}`);
+        }
       }
 
-      if (alert.active === false && sentState[type]) {
-        sentState[type] = false;
-        console.log(`✅ Cleared: ${type}`);
-      }
+    } catch (e) {
+      console.error("❌ Firebase read error:", e.message);
     }
-  });
-
-  console.log("👂 Watching /home/room1/alerts/flags");
+  }, 3000); // every 3 seconds
 }
 
 // ── Keep server alive (Render requirement) ────────────────────
