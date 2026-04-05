@@ -3,46 +3,48 @@
 //  Reads Firebase alert flags → sends Telegram to all subscribers
 // ================================================================
 
-console.log("🚀 IoTMesh backend starting...");
-
 const admin = require("firebase-admin");
 const axios = require("axios");
 const http  = require("http");
 
 // ── Config (Render env vars) ──────────────────────────────────
-const TELEGRAM_TOKEN  = process.env.TELEGRAM_TOKEN;
-const FIREBASE_URL    = process.env.FIREBASE_URL;
-const SERVICE_ACCOUNT = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+const TELEGRAM_TOKEN     = process.env.TELEGRAM_TOKEN;
+const FIREBASE_URL       = process.env.FIREBASE_URL;
+const SERVICE_ACCOUNT    = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
 
-// ── Firebase Init ─────────────────────────────────────────────
+// ── Firebase Admin ────────────────────────────────────────────
 admin.initializeApp({
-  credential: admin.credential.cert(SERVICE_ACCOUNT),
+  credential:  admin.credential.cert(SERVICE_ACCOUNT),
   databaseURL: FIREBASE_URL,
 });
-
-console.log("🔥 Firebase initialized");
-
 const db = admin.database();
 
 // ── Alert config ──────────────────────────────────────────────
 const ALERT_CFG = {
-  GAS:      { emoji: "🚨", title: "Gas Alert",      msgFn: (v) => `High gas level: ${v} PPM (limit: 300)` },
-  DOOR:     { emoji: "🚪", title: "Door Alert",     msgFn: ()  => `Door has been opened` },
-  POWER:    { emoji: "⚡", title: "Power Alert",    msgFn: (v) => `Power switched to ${v == 0 ? "Inverter 🔋" : "Grid 🔌"}` },
-  BATT:     { emoji: "🔋", title: "Battery Alert",  msgFn: (v) => `Low battery: ${v}%` },
-  IGNITION: { emoji: "🔥", title: "Ignition Fired", msgFn: ()  => `Admin triggered ignition sequence` },
+  GAS:      { emoji: "🚨", title: "Gas Alert",        msgFn: (v) => `High gas level: ${v} PPM (limit: 300)` },
+  DOOR:     { emoji: "🚪", title: "Door Alert",       msgFn: ()  => `Door has been opened`                  },
+  POWER:    { emoji: "⚡", title: "Power Alert",      msgFn: (v) => `Power switched to ${v == 0 ? "Inverter 🔋" : "Grid 🔌"}` },
+  BATT:     { emoji: "🔋", title: "Battery Alert",    msgFn: (v) => `Low battery: ${v}%`                   },
+  IGNITION: { emoji: "🔥", title: "Ignition Fired",   msgFn: ()  => `Admin triggered ignition sequence`     },
+  WEATHER:  { emoji: "🌦️", title: "Weather Update",  msgFn: ()  => null },  // custom handler below
 };
 
-// In-memory dedup
+// ── Weather prediction config ─────────────────────────────────
+// Interval: every 10 min, uses pressure readings from Firebase sensor path
+const WEATHER_INTERVAL_MS  = 10 * 60 * 1000;   // 10 minutes
+const WEATHER_BUF_SIZE     = 6;                 // 6 samples = 1 hour window
+
+let pressureBuf    = [];   // circular buffer of {value, time}
+let lastPrediction = null; // dedup — only send on change
+
+// In-memory dedup state
 const sentState = {};
 
 // ── Telegram ──────────────────────────────────────────────────
 async function sendTelegram(chatId, message) {
   try {
     await axios.post(`https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage`, {
-      chat_id: chatId,
-      text: message,
-      parse_mode: "HTML"
+      chat_id: chatId, text: message, parse_mode: "HTML",
     });
     console.log(`📤 Sent to ${chatId}`);
   } catch (e) {
@@ -50,15 +52,12 @@ async function sendTelegram(chatId, message) {
   }
 }
 
-// ── Get subscribers ───────────────────────────────────────────
+// ── Get all subscribers ───────────────────────────────────────
 async function getSubscribers() {
   const ids = [];
-
-  // Admin
   const adminSnap = await db.ref("/telegram/admin/chatId").get();
   if (adminSnap.exists()) ids.push(String(adminSnap.val()));
 
-  // Subscribers
   const metaSnap = await db.ref("/telegram/subscribers/meta/nextIndex").get();
   if (metaSnap.exists()) {
     const total = metaSnap.val();
@@ -67,12 +66,11 @@ async function getSubscribers() {
       if (s.exists() && s.val()) ids.push(String(s.val()));
     }
   }
-
   return [...new Set(ids)];
 }
 
 // ── Alert broadcast ───────────────────────────────────────────
-async function alertAll(type, value, timestamp) {
+async function alertAll(type, data, timestamp) {
   const cfg = ALERT_CFG[type];
   if (!cfg) return;
 
@@ -80,70 +78,165 @@ async function alertAll(type, value, timestamp) {
     ? new Date(timestamp).toLocaleTimeString("en-IN", { hour12: false })
     : new Date().toLocaleTimeString("en-IN", { hour12: false });
 
-  const msg =
-    `<b>${cfg.emoji} IoTMesh — ${cfg.title}</b>\n` +
-    `${cfg.msgFn(value)}\n` +
-    `Time: <code>${time}</code>`;
+  let msg;
+  if (type === "WEATHER") {
+    // Special format: trend + prediction
+    const trend = typeof data === "object" ? data.trend : data;
+    const pred  = typeof data === "object" ? data.prediction : "—";
+    const sign  = trend > 0 ? "+" : "";
+    msg = `<b>🌦️ IoTMesh — Weather Update</b>\n` +
+          `📊 Pressure Trend: <code>${sign}${Number(trend).toFixed(1)} hPa</code>\n` +
+          `🌦️ Prediction: <b>${pred}</b>\n` +
+          `Time: <code>${time}</code>`;
+  } else {
+    const value = typeof data === "object" ? data.value : data;
+    msg = `<b>${cfg.emoji} IoTMesh — ${cfg.title}</b>\n` +
+          `${cfg.msgFn(value)}\n` +
+          `Time: <code>${time}</code>`;
+  }
 
   const subs = await getSubscribers();
   console.log(`📢 ${type}: alerting ${subs.length} subscribers`);
-
   for (const id of subs) {
     await sendTelegram(id, msg);
-    await new Promise(r => setTimeout(r, 300)); // avoid rate limit
+    await new Promise(r => setTimeout(r, 300));
   }
 }
 
-// ── Firebase Listener (FINAL FIXED VERSION) ───────────────────
+// ── Weather prediction helpers ───────────────────────────────
+function getPrediction(trend) {
+  if (trend <= -4)                    return "Strong Rain Prediction 🌧️⚠️";
+  if (trend > -4  && trend <= -2)     return "Possible Rain 🌦️";
+  if (trend > -2  && trend <   2)     return "Stable Weather ⛅";
+  if (trend >=  3)                    return "Clear Weather ☀️";
+  return "Slight Weather Change ⛅";
+}
+
+async function broadcastWeather(trend, prediction) {
+  const trendStr = (trend >= 0 ? "+" : "") + trend.toFixed(1);
+  const msg =
+    `<b>🌤️ IoTMesh — Weather Update</b>
+` +
+    `📊 Pressure Trend: <code>${trendStr} hPa</code> (1 hour)
+` +
+    `🌦️ Prediction: <b>${prediction}</b>
+` +
+    `Time: <code>${new Date().toLocaleTimeString("en-IN", { hour12: false })}</code>`;
+
+  const subs = await getSubscribers();
+  console.log(`🌤️ Weather broadcast to ${subs.length} subscribers: ${prediction}`);
+  for (const id of subs) {
+    await sendTelegram(id, msg);
+    await new Promise(r => setTimeout(r, 300));
+  }
+}
+
+async function runWeatherPrediction() {
+  try {
+    // Read latest pressure from Firebase live sensor path
+    const snap = await db.ref("/home/room1/sensor/pressure").get();
+    if (!snap.exists()) {
+      console.log("⚠️ Weather: no pressure data yet");
+      return;
+    }
+
+    const pressure = parseFloat(snap.val());
+
+    // Validate — BMP180 range is roughly 300–1100 hPa
+    if (isNaN(pressure) || pressure < 800 || pressure > 1100) {
+      console.log(`⚠️ Weather: invalid pressure ${pressure}`);
+      return;
+    }
+
+    // Push into circular buffer
+    pressureBuf.push({ value: pressure, time: new Date().toISOString() });
+    if (pressureBuf.length > WEATHER_BUF_SIZE) {
+      pressureBuf.shift();   // remove oldest to keep size = 6
+    }
+
+    console.log(`🌡️ Pressure sample ${pressureBuf.length}/${WEATHER_BUF_SIZE} = ${pressure.toFixed(1)} hPa`);
+
+    // Need full buffer before predicting
+    if (pressureBuf.length < WEATHER_BUF_SIZE) {
+      console.log(`⏳ Weather: filling buffer (${pressureBuf.length}/${WEATHER_BUF_SIZE})`);
+      return;
+    }
+
+    const oldest  = pressureBuf[0].value;
+    const latest  = pressureBuf[pressureBuf.length - 1].value;
+    const trend   = latest - oldest;
+    const prediction = getPrediction(trend);
+
+    console.log(`📊 Trend: ${trend >= 0 ? "+" : ""}${trend.toFixed(1)} hPa → ${prediction}`);
+
+    // Only broadcast if prediction changed
+    if (prediction === lastPrediction) {
+      console.log("🔁 Same prediction, skipping broadcast");
+      return;
+    }
+
+    lastPrediction = prediction;
+    await broadcastWeather(trend, prediction);
+
+    // Also write to Firebase so the frontend can display current weather
+    await db.ref("/home/room1/weather").set({
+      trend:       parseFloat(trend.toFixed(2)),
+      prediction,
+      latest_hpa:  parseFloat(latest.toFixed(1)),
+      oldest_hpa:  parseFloat(oldest.toFixed(1)),
+      samples:     pressureBuf.length,
+      updated_at:  new Date().toISOString(),
+      timestamp:   admin.database.ServerValue.TIMESTAMP,
+    });
+    console.log("💾 Weather written to Firebase");
+
+  } catch (e) {
+    console.error("❌ Weather prediction error:", e.message);
+  }
+}
+
+// ── Watch Firebase flags ──────────────────────────────────────
 function watchAlerts() {
   const ref = db.ref("/home/room1/alerts/flags");
 
-  console.log("👂 Polling /home/room1/alerts/flags every 3 sec");
+  const handle = async (snap) => {
+    const type = snap.key?.toUpperCase();
+    const data = snap.val();
+    if (!type || !data) return;
 
-  setInterval(async () => {
-    try {
-      const snap = await ref.get();
-      const data = snap.val();
-      if (!data) return;
-
-      console.log("🔄 Checking Firebase:", data);
-
-      for (const type in data) {
-        const alert = data[type];
-
-        if (alert.active === true && !sentState[type]) {
-          sentState[type] = true;
-          await alertAll(type, alert.value, alert.timestamp);
-        }
-
-        if (alert.active === false && sentState[type]) {
-          sentState[type] = false;
-          console.log(`✅ Cleared: ${type}`);
-        }
-      }
-
-    } catch (e) {
-      console.error("❌ Firebase read error:", e.message);
+    if (data.active === true && !sentState[type]) {
+      sentState[type] = true;
+      // Pass full data object so WEATHER handler can access trend + prediction
+      await alertAll(type, data, data.timestamp);
     }
-  }, 5000); // every 5 seconds
+    if (data.active === false && sentState[type]) {
+      sentState[type] = false;
+      console.log(`✅ Cleared: ${type}`);
+    }
+  };
+
+  ref.on("child_added",   handle);
+  ref.on("child_changed", handle);
+  console.log("👂 Watching /home/room1/alerts/flags");
 }
 
-// ── Keep server alive (Render requirement) ────────────────────
-http.createServer((_, res) => {
-  res.writeHead(200);
-  res.end("IoTMesh OK\n");
-}).listen(process.env.PORT || 3000);
+// ── Keep-alive HTTP (Render requires a port) ──────────────────
+http.createServer((_, res) => { res.writeHead(200); res.end("IoTMesh OK\n"); })
+    .listen(process.env.PORT || 3000);
 
 // ── Startup ───────────────────────────────────────────────────
 (async () => {
+  console.log("🚀 IoTMesh backend starting...");
   const adminSnap = await db.ref("/telegram/admin/chatId").get();
-
   if (adminSnap.exists()) {
-    await sendTelegram(
-      adminSnap.val(),
+    await sendTelegram(adminSnap.val(),
       `<b>✅ IoTMesh Backend Online</b>\nAlert system running\nTime: <code>${new Date().toLocaleString("en-IN")}</code>`
     );
   }
-
   watchAlerts();
+
+  // Start weather prediction loop — runs every 10 minutes
+  console.log("🌤️ Weather prediction started (every 10 min)");
+  runWeatherPrediction();  // run once immediately on start
+  setInterval(runWeatherPrediction, WEATHER_INTERVAL_MS);
 })();
