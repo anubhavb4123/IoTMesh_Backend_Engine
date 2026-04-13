@@ -107,8 +107,8 @@ async function alertAll(type, data, timestamp) {
   if (!cfg) return;
 
   const time = timestamp
-    ? new Date(timestamp).toLocaleTimeString("en-IN", { hour12: false })
-    : new Date().toLocaleTimeString("en-IN", { hour12: false });
+    ? new Date(timestamp).toLocaleTimeString("en-IN", { hour12: false, timeZone: "Asia/Kolkata" })
+    : new Date().toLocaleTimeString("en-IN", { hour12: false, timeZone: "Asia/Kolkata" });
 
   let msg;
   if (type === "WEATHER") {
@@ -156,7 +156,7 @@ async function broadcastWeather(trend, prediction) {
 ` +
     `🌦️ Prediction: <b>${prediction}</b>
 ` +
-    `Time: <code>${new Date().toLocaleTimeString("en-IN", { hour12: false })}</code>`;
+    `Time: <code>${new Date().toLocaleTimeString("en-IN", { hour12: false, timeZone: "Asia/Kolkata" })}</code>`;
 
   await saveAlertLog("WEATHER", msg, "info");
 
@@ -279,7 +279,7 @@ async function checkSpecialIgnition() {
       const msg =
         `<b>🔥 IoTMesh — Emergency Ignition</b>\n` +
         `Special ignition triggered manually\n` +
-        `Time: <code>${new Date().toLocaleTimeString("en-IN", { hour12: false })}</code>`;
+        `Time: <code>${new Date().toLocaleTimeString("en-IN", { hour12: false, timeZone: "Asia/Kolkata" })}</code>`;
 
       await saveAlertLog("IGNITION", msg, "critical");
 
@@ -312,7 +312,7 @@ http.createServer((_, res) => { res.writeHead(200); res.end("IoTMesh OK\n"); })
   const adminSnap = await db.ref("/telegram/admin/chatId").get();
   if (adminSnap.exists()) {
     await sendTelegram(adminSnap.val(),
-      `<b>✅ IoTMesh Backend Online</b>\nAlert system running\nTime: <code>${new Date().toLocaleString("en-IN")}</code>`
+      `<b>✅ IoTMesh Backend Online</b>\nAlert system running\nTime: <code>${new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })}</code>`
     );
   }
   watchAlerts();
