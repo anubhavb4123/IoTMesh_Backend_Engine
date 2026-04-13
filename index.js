@@ -69,6 +69,38 @@ async function getSubscribers() {
   return [...new Set(ids)];
 }
 
+// ── Alert log helpers ────────────────────────────────────────
+function stripHtml(str) {
+  return str
+    .replace(/<[^>]+>/g, "")   // remove all HTML tags
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g,  "<")
+    .replace(/&gt;/g,  ">")
+    .trim();
+}
+
+function getSeverity(type) {
+  if (["GAS", "IGNITION"].includes(type))  return "critical";
+  if (["POWER", "BATT"].includes(type))    return "warning";
+  return "info";
+}
+
+async function saveAlertLog(type, message, severity) {
+  try {
+    await db.ref("/home/room1/alerts/logs").push({
+      alert_type:    ALERT_CFG[type]?.title ?? type,
+      message:       stripHtml(message),
+      severity,
+      room:          "room1",
+      acknowledged:  false,
+      timestamp:     Date.now(),
+    });
+    console.log(`📋 Log saved: [${severity}] ${type}`);
+  } catch (e) {
+    console.error("❌ saveAlertLog failed:", e.message);
+  }
+}
+
 // ── Alert broadcast ───────────────────────────────────────────
 async function alertAll(type, data, timestamp) {
   const cfg = ALERT_CFG[type];
@@ -94,6 +126,9 @@ async function alertAll(type, data, timestamp) {
           `${cfg.msgFn(value)}\n` +
           `Time: <code>${time}</code>`;
   }
+
+  // Save to Firebase logs before sending Telegram
+  await saveAlertLog(type, msg, getSeverity(type));
 
   const subs = await getSubscribers();
   console.log(`📢 ${type}: alerting ${subs.length} subscribers`);
@@ -122,6 +157,8 @@ async function broadcastWeather(trend, prediction) {
     `🌦️ Prediction: <b>${prediction}</b>
 ` +
     `Time: <code>${new Date().toLocaleTimeString("en-IN", { hour12: false })}</code>`;
+
+  await saveAlertLog("WEATHER", msg, "info");
 
   const subs = await getSubscribers();
   console.log(`🌤️ Weather broadcast to ${subs.length} subscribers: ${prediction}`);
@@ -239,20 +276,4 @@ http.createServer((_, res) => { res.writeHead(200); res.end("IoTMesh OK\n"); })
   console.log("🌤️ Weather prediction started (every 10 min)");
   runWeatherPrediction();  // run once immediately on start
   setInterval(runWeatherPrediction, WEATHER_INTERVAL_MS);
-
-  // ── Self-ping keep-alive (prevents Render free tier sleep) ──
-  const RENDER_URL    = "https://iotmesh-telegram-alerts-service.onrender.com";
-  const PING_INTERVAL = 300000; // 5 minutes
-
-  setInterval(async () => {
-    try {
-      await axios.get(RENDER_URL);
-      console.log("🏓 Keep-alive ping sent");
-    } catch (e) {
-      // Silent — ping failure should never crash the server
-      console.log("⚠️ Keep-alive ping failed:", e.message);
-    }
-  }, PING_INTERVAL);
-
-  console.log("🏓 Keep-alive started (every 5 min →", RENDER_URL + ")");
 })();
