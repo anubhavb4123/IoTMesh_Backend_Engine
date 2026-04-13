@@ -5,36 +5,36 @@
 
 const admin = require("firebase-admin");
 const axios = require("axios");
-const http  = require("http");
+const http = require("http");
 
 // ── Config (Render env vars) ──────────────────────────────────
-const TELEGRAM_TOKEN     = process.env.TELEGRAM_TOKEN;
-const FIREBASE_URL       = process.env.FIREBASE_URL;
-const SERVICE_ACCOUNT    = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+const TELEGRAM_TOKEN = process.env.TELEGRAM_TOKEN;
+const FIREBASE_URL = process.env.FIREBASE_URL;
+const SERVICE_ACCOUNT = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
 
 // ── Firebase Admin ────────────────────────────────────────────
 admin.initializeApp({
-  credential:  admin.credential.cert(SERVICE_ACCOUNT),
+  credential: admin.credential.cert(SERVICE_ACCOUNT),
   databaseURL: FIREBASE_URL,
 });
 const db = admin.database();
 
 // ── Alert config ──────────────────────────────────────────────
 const ALERT_CFG = {
-  GAS:      { emoji: "🚨", title: "Gas Alert",        msgFn: (v) => `High gas level: ${v} PPM (limit: 300)` },
-  DOOR:     { emoji: "🚪", title: "Door Alert",       msgFn: ()  => `Door has been opened`                  },
-  POWER:    { emoji: "⚡", title: "Power Alert",      msgFn: (v) => `Power switched to ${v == 0 ? "Inverter 🔋" : "Grid 🔌"}` },
-  BATT:     { emoji: "🔋", title: "Battery Alert",    msgFn: (v) => `Low battery: ${v}%`                   },
-  IGNITION: { emoji: "🔥", title: "Ignition Fired",   msgFn: ()  => `Admin triggered ignition sequence`     },
-  WEATHER:  { emoji: "🌦️", title: "Weather Update",  msgFn: ()  => null },  // custom handler below
+  GAS: { emoji: "🚨", title: "Gas Alert", msgFn: (v) => `High gas level: ${v} PPM (limit: 300)` },
+  DOOR: { emoji: "🚪", title: "Door Alert", msgFn: () => `Door has been opened` },
+  POWER: { emoji: "⚡", title: "Power Alert", msgFn: (v) => `Power switched to ${v == 0 ? "Inverter 🔋" : "Grid 🔌"}` },
+  BATT: { emoji: "🔋", title: "Battery Alert", msgFn: (v) => `Low battery: ${v}%` },
+  IGNITION: { emoji: "🔥", title: "Ignition Fired", msgFn: () => `Admin triggered ignition sequence` },
+  WEATHER: { emoji: "🌦️", title: "Weather Update", msgFn: () => null },  // custom handler below
 };
 
 // ── Weather prediction config ─────────────────────────────────
 // Interval: every 10 min, uses pressure readings from Firebase sensor path
-const WEATHER_INTERVAL_MS  = 10 * 60 * 1000;   // 10 minutes
-const WEATHER_BUF_SIZE     = 6;                 // 6 samples = 1 hour window
+const WEATHER_INTERVAL_MS = 10 * 60 * 1000;   // 10 minutes
+const WEATHER_BUF_SIZE = 6;                 // 6 samples = 1 hour window
 
-let pressureBuf    = [];   // circular buffer of {value, time}
+let pressureBuf = [];   // circular buffer of {value, time}
 let lastPrediction = null; // dedup — only send on change
 
 // In-memory dedup state
@@ -74,26 +74,26 @@ function stripHtml(str) {
   return str
     .replace(/<[^>]+>/g, "")   // remove all HTML tags
     .replace(/&amp;/g, "&")
-    .replace(/&lt;/g,  "<")
-    .replace(/&gt;/g,  ">")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
     .trim();
 }
 
 function getSeverity(type) {
-  if (["GAS", "IGNITION"].includes(type))  return "critical";
-  if (["POWER", "BATT"].includes(type))    return "warning";
+  if (["GAS", "IGNITION"].includes(type)) return "critical";
+  if (["POWER", "BATT"].includes(type)) return "warning";
   return "info";
 }
 
 async function saveAlertLog(type, message, severity) {
   try {
     await db.ref("/home/room1/alerts/logs").push({
-      alert_type:    ALERT_CFG[type]?.title ?? type,
-      message:       stripHtml(message),
+      alert_type: ALERT_CFG[type]?.title ?? type,
+      message: stripHtml(message),
       severity,
-      room:          "room1",
-      acknowledged:  false,
-      timestamp:     Date.now(),
+      room: "room1",
+      acknowledged: false,
+      timestamp: Date.now(),
     });
     console.log(`📋 Log saved: [${severity}] ${type}`);
   } catch (e) {
@@ -114,17 +114,17 @@ async function alertAll(type, data, timestamp) {
   if (type === "WEATHER") {
     // Special format: trend + prediction
     const trend = typeof data === "object" ? data.trend : data;
-    const pred  = typeof data === "object" ? data.prediction : "—";
-    const sign  = trend > 0 ? "+" : "";
+    const pred = typeof data === "object" ? data.prediction : "—";
+    const sign = trend > 0 ? "+" : "";
     msg = `<b>🌦️ IoTMesh — Weather Update</b>\n` +
-          `📊 Pressure Trend: <code>${sign}${Number(trend).toFixed(1)} hPa</code>\n` +
-          `🌦️ Prediction: <b>${pred}</b>\n` +
-          `Time: <code>${time}</code>`;
+      `📊 Pressure Trend: <code>${sign}${Number(trend).toFixed(1)} hPa</code>\n` +
+      `🌦️ Prediction: <b>${pred}</b>\n` +
+      `Time: <code>${time}</code>`;
   } else {
     const value = typeof data === "object" ? data.value : data;
     msg = `<b>${cfg.emoji} IoTMesh — ${cfg.title}</b>\n` +
-          `${cfg.msgFn(value)}\n` +
-          `Time: <code>${time}</code>`;
+      `${cfg.msgFn(value)}\n` +
+      `Time: <code>${time}</code>`;
   }
 
   // Save to Firebase logs before sending Telegram
@@ -140,10 +140,10 @@ async function alertAll(type, data, timestamp) {
 
 // ── Weather prediction helpers ───────────────────────────────
 function getPrediction(trend) {
-  if (trend <= -4)                    return "Strong Rain Prediction 🌧️⚠️";
-  if (trend > -4  && trend <= -2)     return "Possible Rain 🌦️";
-  if (trend > -2  && trend <   2)     return "Stable Weather ⛅";
-  if (trend >=  3)                    return "Clear Weather ☀️";
+  if (trend <= -4) return "Strong Rain Prediction 🌧️⚠️";
+  if (trend > -4 && trend <= -2) return "Possible Rain 🌦️";
+  if (trend > -2 && trend < 2) return "Stable Weather ⛅";
+  if (trend >= 3) return "Clear Weather ☀️";
   return "Slight Weather Change ⛅";
 }
 
@@ -199,9 +199,9 @@ async function runWeatherPrediction() {
       return;
     }
 
-    const oldest  = pressureBuf[0].value;
-    const latest  = pressureBuf[pressureBuf.length - 1].value;
-    const trend   = latest - oldest;
+    const oldest = pressureBuf[0].value;
+    const latest = pressureBuf[pressureBuf.length - 1].value;
+    const trend = latest - oldest;
     const prediction = getPrediction(trend);
 
     console.log(`📊 Trend: ${trend >= 0 ? "+" : ""}${trend.toFixed(1)} hPa → ${prediction}`);
@@ -217,13 +217,13 @@ async function runWeatherPrediction() {
 
     // Also write to Firebase so the frontend can display current weather
     await db.ref("/home/room1/weather").set({
-      trend:       parseFloat(trend.toFixed(2)),
+      trend: parseFloat(trend.toFixed(2)),
       prediction,
-      latest_hpa:  parseFloat(latest.toFixed(1)),
-      oldest_hpa:  parseFloat(oldest.toFixed(1)),
-      samples:     pressureBuf.length,
-      updated_at:  new Date().toISOString(),
-      timestamp:   admin.database.ServerValue.TIMESTAMP,
+      latest_hpa: parseFloat(latest.toFixed(1)),
+      oldest_hpa: parseFloat(oldest.toFixed(1)),
+      samples: pressureBuf.length,
+      updated_at: new Date().toISOString(),
+      timestamp: admin.database.ServerValue.TIMESTAMP,
     });
     console.log("💾 Weather written to Firebase");
 
@@ -241,6 +241,9 @@ function watchAlerts() {
     const data = snap.val();
     if (!type || !data) return;
 
+    // IGNITION is handled exclusively via /home/special/ignition
+    if (type === "IGNITION") return;
+
     if (data.active === true && !sentState[type]) {
       sentState[type] = true;
       // Pass full data object so WEATHER handler can access trend + prediction
@@ -252,7 +255,7 @@ function watchAlerts() {
     }
   };
 
-  ref.on("child_added",   handle);
+  ref.on("child_added", handle);
   ref.on("child_changed", handle);
   console.log("👂 Watching /home/room1/alerts/flags");
 }
@@ -262,7 +265,7 @@ let lastIgnitionState = 0;
 
 async function checkSpecialIgnition() {
   try {
-    const ref  = db.ref("/home/special/ignition");
+    const ref = db.ref("/special/ignition");
     const snap = await ref.get();
 
     if (!snap.exists()) return;
@@ -301,7 +304,7 @@ async function checkSpecialIgnition() {
 
 // ── Keep-alive HTTP (Render requires a port) ──────────────────
 http.createServer((_, res) => { res.writeHead(200); res.end("IoTMesh OK\n"); })
-    .listen(process.env.PORT || 3000);
+  .listen(process.env.PORT || 3000);
 
 // ── Startup ───────────────────────────────────────────────────
 (async () => {
@@ -313,7 +316,7 @@ http.createServer((_, res) => { res.writeHead(200); res.end("IoTMesh OK\n"); })
     );
   }
   watchAlerts();
-  
+
   setInterval(checkSpecialIgnition, 3000);
 
   // Start weather prediction loop — runs every 10 minutes
