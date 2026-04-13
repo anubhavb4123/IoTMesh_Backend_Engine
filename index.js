@@ -257,6 +257,39 @@ function watchAlerts() {
   console.log("👂 Watching /home/room1/alerts/flags");
 }
 
+// ── Watch Special Ignition Trigger ────────────────────────────
+function watchSpecialIgnition() {
+  const ref = db.ref("/home/special/ignition");
+
+  ref.on("value", async (snap) => {
+    const val = snap.val();
+
+    if (val === 1) {
+      console.log("🔥 Special Ignition Triggered!");
+
+      const msg =
+        `<b>🔥 IoTMesh — Emergency Ignition</b>\n` +
+        `Special ignition triggered manually\n` +
+        `Time: <code>${new Date().toLocaleTimeString("en-IN", { hour12: false })}</code>`;
+
+      // Save to Firebase logs
+      await saveAlertLog("IGNITION", msg, "critical");
+
+      // Send to all users
+      const subs = await getSubscribers();
+      for (const id of subs) {
+        await sendTelegram(id, msg);
+        await new Promise(r => setTimeout(r, 300));
+      }
+
+      // OPTIONAL: reset back to 0 after trigger (recommended)
+      await ref.set(0);
+    }
+  });
+
+  console.log("👂 Watching /home/special/ignition");
+}
+
 // ── Keep-alive HTTP (Render requires a port) ──────────────────
 http.createServer((_, res) => { res.writeHead(200); res.end("IoTMesh OK\n"); })
     .listen(process.env.PORT || 3000);
@@ -271,6 +304,8 @@ http.createServer((_, res) => { res.writeHead(200); res.end("IoTMesh OK\n"); })
     );
   }
   watchAlerts();
+  
+  watchSpecialIgnition();
 
   // Start weather prediction loop — runs every 10 minutes
   console.log("🌤️ Weather prediction started (every 10 min)");
