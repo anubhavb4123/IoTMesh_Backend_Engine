@@ -206,6 +206,11 @@ async function runWeatherPrediction() {
 
     console.log(`📊 Trend: ${trend >= 0 ? "+" : ""}${trend.toFixed(1)} hPa → ${prediction}`);
 
+    // Update prediction to Firebase at /home/room1/sensor
+    await db.ref("/home/room1/sensor").update({
+      prediction: prediction
+    });
+
     // Only broadcast if prediction changed
     if (prediction === lastPrediction) {
       console.log("🔁 Same prediction, skipping broadcast");
