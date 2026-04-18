@@ -319,6 +319,15 @@ http.createServer((_, res) => { res.writeHead(200); res.end("IoTMesh OK\n"); })
 
   setInterval(checkSpecialIgnition, 3000);
 
+  setInterval(async () => {
+    try {
+      await axios.get(`https://iotmesh-telegram-alerts-service.onrender.com`);
+      console.log("🔁 Self ping OK");
+    } catch (e) {
+      console.log("❌ Self ping failed");
+    }
+  }, 5 * 60 * 1000); // 5 min
+
   // Start weather prediction loop — runs every 10 minutes
   console.log("🌤️ Weather prediction started (every 10 min)");
   runWeatherPrediction();  // run once immediately on start
