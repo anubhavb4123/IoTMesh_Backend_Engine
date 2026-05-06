@@ -266,27 +266,29 @@ function watchAlerts() {
   console.log("👂 Watching /home/room1/alerts/flags");
 }
 
-// ── Watch battery & power via Firebase listeners ──────────────
-// Uses real-time listeners on the exact paths the ESP writes:
-//   /home/room1/sensor/batteryPercent  (int)
-//   /home/room1/sensor/batteryVoltage  (float)
-//   /home/room1/sensor/power           (int: 0=Inverter, 1=Grid)
-function watchBatteryAndPower() {
+// ── Watch battery & power from /home/room1/sensor ─────────────
+// Single listener on the sensor path the ESP updates.
+// Tracks previous values — alerts only fire on actual change.
+let lastBatteryPercent = null;   // dedup battery alerts
+let batteryAlertActive = false;  // tracks if low-batt flag is set
 
-  // ── Battery: listener on batteryPercent ──
-  db.ref("/home/room1/sensor/batteryPercent").on("value", async (snap) => {
+function watchBatteryAndPower() {
+  db.ref("/home/room1/sensor").on("value", async (snap) => {
     try {
       if (!snap.exists()) return;
-      const percent = parseInt(snap.val());
-      if (isNaN(percent)) return;
+      const sensor = snap.val();
 
-      if (percent <= LOW_BATT_THRESHOLD) {
-        // Fetch voltage for a richer alert message
-        const voltSnap = await db.ref("/home/room1/sensor/batteryVoltage").get();
-        const voltage = voltSnap.exists() ? parseFloat(voltSnap.val()).toFixed(1) : "—";
+      // ── Battery ──
+      const percent = parseInt(sensor.batteryPercent);
+      const voltage = sensor.batteryVoltage != null
+        ? parseFloat(sensor.batteryVoltage).toFixed(1)
+        : "—";
 
-        const flagSnap = await db.ref("/home/room1/alerts/flags/BATT").get();
-        if (!flagSnap.exists() || !flagSnap.val().active) {
+      if (!isNaN(percent) && percent !== lastBatteryPercent) {
+        lastBatteryPercent = percent;
+
+        if (percent <= LOW_BATT_THRESHOLD && !batteryAlertActive) {
+          batteryAlertActive = true;
           await db.ref("/home/room1/alerts/flags/BATT").set({
             active: true,
             value: percent,
@@ -294,11 +296,8 @@ function watchBatteryAndPower() {
             timestamp: Date.now()
           });
           console.log(`🔋 Low battery alert: ${percent}% | ${voltage}V`);
-        }
-      } else {
-        // Clear if previously active
-        const flagSnap = await db.ref("/home/room1/alerts/flags/BATT").get();
-        if (flagSnap.exists() && flagSnap.val().active) {
+        } else if (percent > LOW_BATT_THRESHOLD && batteryAlertActive) {
+          batteryAlertActive = false;
           await db.ref("/home/room1/alerts/flags/BATT").set({
             active: false,
             value: percent,
@@ -307,33 +306,26 @@ function watchBatteryAndPower() {
           console.log(`🔋 Battery recovered: ${percent}%`);
         }
       }
-    } catch (e) {
-      console.error("❌ Battery listener error:", e.message);
-    }
-  });
-  console.log("👂 Watching /home/room1/sensor/batteryPercent");
 
-  // ── Power: listener on power state ──
-  db.ref("/home/room1/sensor/power").on("value", async (snap) => {
-    try {
-      if (!snap.exists()) return;
-      const power = parseInt(snap.val());
-      if (isNaN(power)) return;
-
-      if (lastPowerState !== null && lastPowerState !== power) {
-        await db.ref("/home/room1/alerts/flags/POWER").set({
-          active: true,
-          value: power,
-          timestamp: Date.now()
-        });
-        console.log(`⚡ Power switched: ${power === 1 ? "Grid" : "Inverter"}`);
+      // ── Power ──
+      const power = parseInt(sensor.power);
+      if (!isNaN(power)) {
+        if (lastPowerState !== null && lastPowerState !== power) {
+          await db.ref("/home/room1/alerts/flags/POWER").set({
+            active: true,
+            value: power,
+            timestamp: Date.now()
+          });
+          console.log(`⚡ Power switched: ${power === 1 ? "Grid" : "Inverter"}`);
+        }
+        lastPowerState = power;
       }
-      lastPowerState = power;
+
     } catch (e) {
-      console.error("❌ Power listener error:", e.message);
+      console.error("❌ Sensor listener error:", e.message);
     }
   });
-  console.log("👂 Watching /home/room1/sensor/power");
+  console.log("👂 Watching /home/room1/sensor (battery + power)");
 }
 
 // ── Watch Special Ignition Trigger ────────────────────────────
