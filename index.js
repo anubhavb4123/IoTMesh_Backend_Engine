@@ -316,7 +316,17 @@ function watchBatteryAndPower() {
             value: power,
             timestamp: Date.now()
           });
-          console.log(`⚡ Power switched: ${power === 1 ? "Grid" : "Inverter"}`);
+          console.log(`⚡ Power switched: ${power === 1 ? "Grid 🔌" : "Inverter 🔋"}`);
+          // Reset flag after 5s so sentState clears and next switch fires too
+          setTimeout(async () => {
+            try {
+              await db.ref("/home/room1/alerts/flags/POWER").set({
+                active: false,
+                value: power,
+                timestamp: Date.now()
+              });
+            } catch (e) { /* ignore */ }
+          }, 5000);
         }
         lastPowerState = power;
       }
