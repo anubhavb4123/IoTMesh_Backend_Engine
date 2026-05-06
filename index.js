@@ -91,12 +91,13 @@ function getSeverity(type) {
   return "info";
 }
 
-async function saveAlertLog(type, message, severity) {
+async function saveAlertLog(type, message, severity, sensorValue = null) {
   try {
     await db.ref("/home/room1/alerts/logs").push({
-      alert_type: ALERT_CFG[type]?.title ?? type,
+      alert_type: type,                   // raw key: GAS, DOOR, POWER, BATT, IGNITION
       message: stripHtml(message),
       severity,
+      sensor_value: sensorValue,
       room: "room1",
       acknowledged: false,
       timestamp: Date.now(),
@@ -134,7 +135,8 @@ async function alertAll(type, data, timestamp) {
   }
 
   // Save to Firebase logs before sending Telegram
-  await saveAlertLog(type, msg, getSeverity(type));
+  const value = typeof data === "object" ? data.value : data;
+  await saveAlertLog(type, msg, getSeverity(type), typeof value === "number" ? value : null);
 
   const subs = await getSubscribers();
   console.log(`📢 ${type}: alerting ${subs.length} subscribers`);
@@ -164,7 +166,7 @@ async function broadcastWeather(trend, prediction) {
 ` +
     `Time: <code>${new Date().toLocaleTimeString("en-IN", { hour12: false, timeZone: "Asia/Kolkata" })}</code>`;
 
-  await saveAlertLog("WEATHER", msg, "info");
+  await saveAlertLog("WEATHER", msg, "info", null);
 
   const subs = await getSubscribers();
   console.log(`🌤️ Weather broadcast to ${subs.length} subscribers: ${prediction}`);
@@ -359,7 +361,7 @@ async function checkSpecialIgnition() {
         `Special ignition triggered manually\n` +
         `Time: <code>${new Date().toLocaleTimeString("en-IN", { hour12: false, timeZone: "Asia/Kolkata" })}</code>`;
 
-      await saveAlertLog("IGNITION", msg, "critical");
+      await saveAlertLog("IGNITION", msg, "critical", null);
 
       const subs = await getSubscribers();
       console.log(`📢 IGNITION: alerting ${subs.length} subscribers`);
