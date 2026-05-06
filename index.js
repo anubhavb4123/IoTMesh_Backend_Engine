@@ -29,6 +29,12 @@ const ALERT_CFG = {
   WEATHER: { emoji: "🌦️", title: "Weather Update", msgFn: () => null },  // custom handler below
 };
 
+// ── Thresholds for monitoring ──────────────────────────────────
+const LOW_BATT_THRESHOLD = 20; // %
+
+// ── State for monitoring ───────────────────────────────────────
+let lastPowerState = null;
+
 // ── Weather prediction config ─────────────────────────────────
 // Interval: every 10 min, uses pressure readings from Firebase sensor path
 const WEATHER_INTERVAL_MS = 10 * 60 * 1000;   // 10 minutes
@@ -260,6 +266,56 @@ function watchAlerts() {
   console.log("👂 Watching /home/room1/alerts/flags");
 }
 
+// ── Monitor sensors for low battery and power switch ──────────
+async function monitorSensors() {
+  try {
+    // Check battery level
+    const battSnap = await db.ref("/home/room1/sensor/battery").get();
+    if (battSnap.exists()) {
+      const batt = parseFloat(battSnap.val());
+      if (!isNaN(batt)) {
+        if (batt < LOW_BATT_THRESHOLD) {
+          // Set low battery alert
+          await db.ref("/home/room1/alerts/flags/BATT").set({
+            active: true,
+            value: batt,
+            timestamp: Date.now()
+          });
+        } else {
+          // Clear if previously active
+          const flagSnap = await db.ref("/home/room1/alerts/flags/BATT").get();
+          if (flagSnap.exists() && flagSnap.val().active) {
+            await db.ref("/home/room1/alerts/flags/BATT").set({
+              active: false,
+              value: batt,
+              timestamp: Date.now()
+            });
+          }
+        }
+      }
+    }
+
+    // Check power switch
+    const powerSnap = await db.ref("/home/room1/sensor/power").get();
+    if (powerSnap.exists()) {
+      const power = parseInt(powerSnap.val());
+      if (!isNaN(power)) {
+        if (lastPowerState !== null && lastPowerState !== power) {
+          // Power switched, set alert
+          await db.ref("/home/room1/alerts/flags/POWER").set({
+            active: true,
+            value: power,
+            timestamp: Date.now()
+          });
+        }
+        lastPowerState = power;
+      }
+    }
+  } catch (e) {
+    console.error("❌ Monitor sensors error:", e.message);
+  }
+}
+
 // ── Watch Special Ignition Trigger ────────────────────────────
 let lastIgnitionState = 0;
 
@@ -316,6 +372,9 @@ http.createServer((_, res) => { res.writeHead(200); res.end("IoTMesh OK\n"); })
     );
   }
   watchAlerts();
+
+  // Start monitoring sensors for low battery and power switch
+  setInterval(monitorSensors, 10000); // Check every 10 seconds
 
   setInterval(checkSpecialIgnition, 3000);
 
