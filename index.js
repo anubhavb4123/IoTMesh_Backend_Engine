@@ -266,54 +266,74 @@ function watchAlerts() {
   console.log("👂 Watching /home/room1/alerts/flags");
 }
 
-// ── Monitor sensors for low battery and power switch ──────────
-async function monitorSensors() {
-  try {
-    // Check battery level
-    const battSnap = await db.ref("/home/room1/sensor/battery").get();
-    if (battSnap.exists()) {
-      const batt = parseFloat(battSnap.val());
-      if (!isNaN(batt)) {
-        if (batt < LOW_BATT_THRESHOLD) {
-          // Set low battery alert
+// ── Watch battery & power via Firebase listeners ──────────────
+// Uses real-time listeners on the exact paths the ESP writes:
+//   /home/room1/sensor/batteryPercent  (int)
+//   /home/room1/sensor/batteryVoltage  (float)
+//   /home/room1/sensor/power           (int: 0=Inverter, 1=Grid)
+function watchBatteryAndPower() {
+
+  // ── Battery: listener on batteryPercent ──
+  db.ref("/home/room1/sensor/batteryPercent").on("value", async (snap) => {
+    try {
+      if (!snap.exists()) return;
+      const percent = parseInt(snap.val());
+      if (isNaN(percent)) return;
+
+      if (percent <= LOW_BATT_THRESHOLD) {
+        // Fetch voltage for a richer alert message
+        const voltSnap = await db.ref("/home/room1/sensor/batteryVoltage").get();
+        const voltage = voltSnap.exists() ? parseFloat(voltSnap.val()).toFixed(1) : "—";
+
+        const flagSnap = await db.ref("/home/room1/alerts/flags/BATT").get();
+        if (!flagSnap.exists() || !flagSnap.val().active) {
           await db.ref("/home/room1/alerts/flags/BATT").set({
             active: true,
-            value: batt,
+            value: percent,
+            voltage,
             timestamp: Date.now()
           });
-        } else {
-          // Clear if previously active
-          const flagSnap = await db.ref("/home/room1/alerts/flags/BATT").get();
-          if (flagSnap.exists() && flagSnap.val().active) {
-            await db.ref("/home/room1/alerts/flags/BATT").set({
-              active: false,
-              value: batt,
-              timestamp: Date.now()
-            });
-          }
+          console.log(`🔋 Low battery alert: ${percent}% | ${voltage}V`);
+        }
+      } else {
+        // Clear if previously active
+        const flagSnap = await db.ref("/home/room1/alerts/flags/BATT").get();
+        if (flagSnap.exists() && flagSnap.val().active) {
+          await db.ref("/home/room1/alerts/flags/BATT").set({
+            active: false,
+            value: percent,
+            timestamp: Date.now()
+          });
+          console.log(`🔋 Battery recovered: ${percent}%`);
         }
       }
+    } catch (e) {
+      console.error("❌ Battery listener error:", e.message);
     }
+  });
+  console.log("👂 Watching /home/room1/sensor/batteryPercent");
 
-    // Check power switch
-    const powerSnap = await db.ref("/home/room1/sensor/power").get();
-    if (powerSnap.exists()) {
-      const power = parseInt(powerSnap.val());
-      if (!isNaN(power)) {
-        if (lastPowerState !== null && lastPowerState !== power) {
-          // Power switched, set alert
-          await db.ref("/home/room1/alerts/flags/POWER").set({
-            active: true,
-            value: power,
-            timestamp: Date.now()
-          });
-        }
-        lastPowerState = power;
+  // ── Power: listener on power state ──
+  db.ref("/home/room1/sensor/power").on("value", async (snap) => {
+    try {
+      if (!snap.exists()) return;
+      const power = parseInt(snap.val());
+      if (isNaN(power)) return;
+
+      if (lastPowerState !== null && lastPowerState !== power) {
+        await db.ref("/home/room1/alerts/flags/POWER").set({
+          active: true,
+          value: power,
+          timestamp: Date.now()
+        });
+        console.log(`⚡ Power switched: ${power === 1 ? "Grid" : "Inverter"}`);
       }
+      lastPowerState = power;
+    } catch (e) {
+      console.error("❌ Power listener error:", e.message);
     }
-  } catch (e) {
-    console.error("❌ Monitor sensors error:", e.message);
-  }
+  });
+  console.log("👂 Watching /home/room1/sensor/power");
 }
 
 // ── Watch Special Ignition Trigger ────────────────────────────
@@ -373,8 +393,8 @@ http.createServer((_, res) => { res.writeHead(200); res.end("IoTMesh OK\n"); })
   }
   watchAlerts();
 
-  // Start monitoring sensors for low battery and power switch
-  setInterval(monitorSensors, 10000); // Check every 10 seconds
+  // Watch battery & power via real-time Firebase listeners
+  watchBatteryAndPower();
 
   setInterval(checkSpecialIgnition, 3000);
 
