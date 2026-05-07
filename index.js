@@ -21,16 +21,20 @@ const db = admin.database();
 
 // ── Alert config ──────────────────────────────────────────────
 const ALERT_CFG = {
-  GAS: { emoji: "🚨", title: "Gas Alert", msgFn: (v) => `High gas level: ${v} PPM (limit: 300)` },
-  DOOR: { emoji: "🚪", title: "Door Alert", msgFn: () => `Door has been opened` },
-  POWER: { emoji: "⚡", title: "Power Alert", msgFn: (v) => `Power switched to ${v == 0 ? "Inverter 🔋" : "Grid 🔌"}` },
-  BATT: { emoji: "🔋", title: "Battery Alert", msgFn: (v) => `Low battery: ${v}%` },
+  GAS:      { emoji: "🚨", title: "Gas Alert",      msgFn: (v) => `High gas level: ${v} PPM (threshold: 300 PPM)` },
+  DOOR:     { emoji: "🚪", title: "Door Alert",     msgFn: () => `Door has been opened` },
+  POWER:    { emoji: "⚡", title: "Power Alert",    msgFn: (v) => `Power switched to ${v == 0 ? "Inverter 🔋" : "Grid 🔌"}` },
+  BATT:     { emoji: "🔋", title: "Battery Alert",  msgFn: (v) => `Low battery: ${v}%` },
   IGNITION: { emoji: "🔥", title: "Ignition Fired", msgFn: () => `Admin triggered ignition sequence` },
-  WEATHER: { emoji: "🌦️", title: "Weather Update", msgFn: () => null },  // custom handler below
+  HUMIDITY: { emoji: "💧", title: "Humidity Alert", msgFn: (v) => `Humidity out of range: ${v}% (normal: 30–70%)` },
+  WEATHER:  { emoji: "🌦️", title: "Weather Update", msgFn: () => null },  // custom handler below
 };
 
 // ── Thresholds for monitoring ──────────────────────────────────
-const LOW_BATT_THRESHOLD = 20; // %
+const LOW_BATT_THRESHOLD  = 20;   // %
+const HIGH_GAS_THRESHOLD  = 300;  // PPM
+const HIGH_HUM_THRESHOLD  = 70;   // %
+const LOW_HUM_THRESHOLD   = 30;   // %
 
 // ── State for monitoring ───────────────────────────────────────
 let lastPowerState = null;
@@ -87,7 +91,7 @@ function stripHtml(str) {
 
 function getSeverity(type) {
   if (["GAS", "IGNITION"].includes(type)) return "critical";
-  if (["POWER", "BATT"].includes(type)) return "warning";
+  if (["POWER", "BATT", "HUMIDITY"].includes(type)) return "warning";
   return "info";
 }
 
@@ -268,11 +272,13 @@ function watchAlerts() {
   console.log("👂 Watching /home/room1/alerts/flags");
 }
 
-// ── Watch battery & power from /home/room1/sensor ─────────────
+// ── Watch battery, power, gas & humidity from /home/room1/sensor ─
 // Single listener on the sensor path the ESP updates.
 // Tracks previous values — alerts only fire on actual change.
 let lastBatteryPercent = null;   // dedup battery alerts
 let batteryAlertActive = false;  // tracks if low-batt flag is set
+let gasAlertActive     = false;  // tracks if high-gas flag is set
+let humidityAlertActive = false; // tracks if humidity-out-of-range flag is set
 
 function watchBatteryAndPower() {
   db.ref("/home/room1/sensor").on("value", async (snap) => {
@@ -333,11 +339,56 @@ function watchBatteryAndPower() {
         lastPowerState = power;
       }
 
+      // ── Gas ──
+      const gas = parseFloat(sensor.gas);
+      if (!isNaN(gas)) {
+        if (gas > HIGH_GAS_THRESHOLD && !gasAlertActive) {
+          gasAlertActive = true;
+          await db.ref("/home/room1/alerts/flags/GAS").set({
+            active: true,
+            value: Math.round(gas),
+            timestamp: Date.now()
+          });
+          console.log(`🚨 High gas alert: ${gas.toFixed(1)} PPM`);
+        } else if (gas <= HIGH_GAS_THRESHOLD && gasAlertActive) {
+          gasAlertActive = false;
+          await db.ref("/home/room1/alerts/flags/GAS").set({
+            active: false,
+            value: Math.round(gas),
+            timestamp: Date.now()
+          });
+          console.log(`✅ Gas cleared: ${gas.toFixed(1)} PPM`);
+        }
+      }
+
+      // ── Humidity ──
+      const humidity = parseFloat(sensor.humidity);
+      if (!isNaN(humidity)) {
+        const outOfRange = humidity < LOW_HUM_THRESHOLD || humidity > HIGH_HUM_THRESHOLD;
+        if (outOfRange && !humidityAlertActive) {
+          humidityAlertActive = true;
+          await db.ref("/home/room1/alerts/flags/HUMIDITY").set({
+            active: true,
+            value: Math.round(humidity),
+            timestamp: Date.now()
+          });
+          console.log(`💧 Humidity out of range: ${humidity.toFixed(1)}%`);
+        } else if (!outOfRange && humidityAlertActive) {
+          humidityAlertActive = false;
+          await db.ref("/home/room1/alerts/flags/HUMIDITY").set({
+            active: false,
+            value: Math.round(humidity),
+            timestamp: Date.now()
+          });
+          console.log(`✅ Humidity recovered: ${humidity.toFixed(1)}%`);
+        }
+      }
+
     } catch (e) {
       console.error("❌ Sensor listener error:", e.message);
     }
   });
-  console.log("👂 Watching /home/room1/sensor (battery + power)");
+  console.log("👂 Watching /home/room1/sensor (battery + power + gas + humidity)");
 }
 
 // ── Watch Special Ignition Trigger ────────────────────────────
