@@ -434,8 +434,56 @@ async function checkSpecialIgnition() {
 }
 
 // ── Keep-alive HTTP (Render requires a port) ──────────────────
-http.createServer((_, res) => { res.writeHead(200); res.end("IoTMesh OK\n"); })
-  .listen(process.env.PORT || 3000);
+http.createServer((req, res) => {
+
+  // ── Google Assistant → IFTTT → IoTMesh compatibility layer ──
+  // Isolated webhook: POST /iotmesh/control
+  // Body: { "room": "<room>", "device": "<device>", "action": "on"|"off" }
+  // Writes true/false to Firebase: controls/${room}/${device}
+  if (req.method === "POST" && req.url === "/iotmesh/control") {
+    let body = "";
+
+    req.on("data", (chunk) => { body += chunk.toString(); });
+
+    req.on("end", async () => {
+      try {
+        const { room, device, action } = JSON.parse(body);
+
+        if (!room || !device || !action) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ success: false, error: "Missing required fields: room, device, action" }));
+          return;
+        }
+
+        if (action !== "on" && action !== "off") {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ success: false, error: "Invalid action. Must be 'on' or 'off'" }));
+          return;
+        }
+
+        const value = action === "on";
+        await db.ref(`controls/${room}/${device}`).set(value);
+
+        console.log(`🎙️ IFTTT Control: controls/${room}/${device} → ${value}`);
+
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ success: true, room, device, action, value }));
+
+      } catch (e) {
+        console.error("❌ /iotmesh/control error:", e.message);
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ success: false, error: "Internal server error" }));
+      }
+    });
+
+    return; // Handled — do not fall through to keep-alive response
+  }
+
+  // ── Original keep-alive response (unchanged) ──────────────────
+  res.writeHead(200);
+  res.end("IoTMesh OK\n");
+
+}).listen(process.env.PORT || 3000);
 
 // ── Startup ───────────────────────────────────────────────────
 (async () => {
