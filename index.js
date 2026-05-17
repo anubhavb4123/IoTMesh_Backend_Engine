@@ -515,10 +515,29 @@ async function processVoiceCommand(chatId, senderName, text) {
   }
 }
 
-// ── Long-polling loop ─────────────────────────────────────────
-let botUpdateOffset = 0;  // tracks last processed Telegram update_id
+// -- Long-polling loop -------------------------------------------
+let botUpdateOffset = 0;     // tracks last processed Telegram update_id
+let pollActive      = false; // single-instance guard -- prevents overlap on Render redeploys
+
+// Clears any registered webhook before starting long-polling.
+// Webhook + getUpdates at the same time = 409 Conflict.
+async function clearWebhook() {
+  try {
+    await axios.post(
+      `https://api.telegram.org/bot${TELEGRAM_TOKEN}/deleteWebhook`,
+      { drop_pending_updates: false }
+    );
+    console.log("[VOICE] Webhook cleared -- long-polling ready");
+  } catch (e) {
+    console.error(`[VOICE] deleteWebhook failed (non-fatal): ${e.message}`);
+  }
+}
 
 async function pollBotUpdates() {
+  // Guard: prevent two concurrent getUpdates calls on fast Render redeploys
+  if (pollActive) return;
+  pollActive = true;
+
   try {
     const res = await axios.get(
       `https://api.telegram.org/bot${TELEGRAM_TOKEN}/getUpdates`,
@@ -528,40 +547,48 @@ async function pollBotUpdates() {
     const updates = res.data?.result || [];
 
     for (const update of updates) {
-      // Advance offset immediately — never re-process even if handler throws
+      // Advance offset first -- never re-process even if handler throws
       botUpdateOffset = update.update_id + 1;
 
       const msg = update.message;
-      if (!msg || !msg.text) continue;  // skip stickers, photos, service msgs, etc.
+      if (!msg || !msg.text) continue;
 
       const fromChatId = String(msg.chat.id);
-      const chatType   = msg.chat.type;  // "private" | "group" | "supergroup"
+      const chatType   = msg.chat.type;
       const senderName = msg.from?.username
         ? `@${msg.from.username}`
         : (msg.from?.first_name || "unknown");
       const text = msg.text;
 
-      // ── Authorization gate ───────────────────────────────────
-      // Group/supergroup messages: must come from the authorised VOICE_GROUP_ID.
-      // Private messages (direct DM to the bot): always allowed.
+      // Authorization gate: only accept group msgs from VOICE_GROUP_ID; DMs always pass
       if (VOICE_GROUP_ID && chatType !== "private" && fromChatId !== VOICE_GROUP_ID) {
-        console.log(`[VOICE] 🚫 Rejected msg from unauthorised chat ${fromChatId} (${chatType}): "${text}"`);
+        console.log(`[VOICE] REJECTED from unauthorised chat ${fromChatId} (${chatType}): "${text}"`);
         continue;
       }
 
-      console.log(`[VOICE] 📨 chat: ${fromChatId} (${chatType}) | from: ${senderName} | "${text}"`);
+      console.log(`[VOICE] INCOMING | chat: ${fromChatId} (${chatType}) | from: ${senderName} | "${text}"`);
 
       await processVoiceCommand(fromChatId, senderName, text);
     }
 
   } catch (e) {
-    // ECONNABORTED / ETIMEDOUT are expected from long-poll — suppress them
-    if (e.code !== "ECONNABORTED" && e.code !== "ETIMEDOUT") {
-      console.error(`[VOICE] ❌ Polling error: ${e.message}`);
+    const status = e.response?.status;
+
+    if (e.code === "ECONNABORTED" || e.code === "ETIMEDOUT") {
+      // Normal long-poll expiry -- loop silently
+    } else if (status === 409) {
+      // 409: old Render instance still alive with an open getUpdates session.
+      // Back off 5 s and retry -- it will clear on its own.
+      console.warn("[VOICE] 409 Conflict -- another session open, retrying in 5 s...");
+      pollActive = false;
+      setTimeout(pollBotUpdates, 5000);
+      return;
+    } else {
+      console.error(`[VOICE] Polling error: ${e.message}`);
     }
   }
 
-  // Re-enter immediately; the 30 s server-side timeout is the natural throttle
+  pollActive = false;
   setImmediate(pollBotUpdates);
 }
 
