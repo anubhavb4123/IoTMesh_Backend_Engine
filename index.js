@@ -436,7 +436,7 @@ async function checkSpecialIgnition() {
 // ── Bot Command Listener (long polling) ──────────────────────
 // Listens for incoming messages sent to the bot.
 // Currently supported commands:
-//   "lobby light" → toggles /home/room1/lights/lobby (0 ↔ 1)
+//   "lobby light" → toggles /home/room1/controls/lobbyLight (false ↔ true)
 
 let botUpdateOffset = 0;  // tracks last processed Telegram update ID
 
@@ -444,10 +444,10 @@ async function processBotMessage(chatId, text) {
   const cmd = text.trim().toLowerCase();
 
   if (cmd === "lobby light on" || cmd === "lobby light off") {
-    const newState = cmd === "lobby light on" ? 1 : 0;
-    const stateLabel = newState === 1 ? "ON 💡" : "OFF 🌑";
+    const newState = cmd === "lobby light on" ? true : false;
+    const stateLabel = newState === true ? "ON 💡" : "OFF 🌑";
     try {
-      await db.ref("/home/room1/lights/lobby").set(newState);
+      await db.ref("/home/room1/controls/lobbyLight").set(newState);
       console.log(`💡 Lobby light → ${stateLabel} (by chat ${chatId})`);
       await sendTelegram(
         chatId,
