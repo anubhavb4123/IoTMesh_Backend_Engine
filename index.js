@@ -443,26 +443,19 @@ let botUpdateOffset = 0;  // tracks last processed Telegram update ID
 async function processBotMessage(chatId, text) {
   const cmd = text.trim().toLowerCase();
 
-  if (cmd === "lobby light") {
+  if (cmd === "lobby light on" || cmd === "lobby light off") {
+    const newState = cmd === "lobby light on" ? 1 : 0;
+    const stateLabel = newState === 1 ? "ON 💡" : "OFF 🌑";
     try {
-      // Read current lobby light state from Firebase
-      const snap = await db.ref("/home/room1/lights/lobby").get();
-      const currentState = snap.exists() ? Number(snap.val()) : 0;
-      const newState = currentState === 1 ? 0 : 1;  // toggle
-
-      // Write new state to Firebase
       await db.ref("/home/room1/lights/lobby").set(newState);
-
-      const stateLabel = newState === 1 ? "ON 💡" : "OFF 🌑";
-      console.log(`💡 Lobby light toggled → ${stateLabel} (by chat ${chatId})`);
-
+      console.log(`💡 Lobby light → ${stateLabel} (by chat ${chatId})`);
       await sendTelegram(
         chatId,
         `<b>💡 IoTMesh — Lobby Light</b>\nLobby light turned <b>${stateLabel}</b>\nTime: <code>${new Date().toLocaleTimeString("en-IN", { hour12: false, timeZone: "Asia/Kolkata" })}</code>`
       );
     } catch (e) {
-      console.error("❌ Lobby light toggle error:", e.message);
-      await sendTelegram(chatId, "❌ Failed to toggle lobby light. Please try again.");
+      console.error("❌ Lobby light error:", e.message);
+      await sendTelegram(chatId, "❌ Failed to update lobby light. Please try again.");
     }
     return;
   }
