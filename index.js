@@ -433,57 +433,79 @@ async function checkSpecialIgnition() {
   }
 }
 
-// ── Keep-alive HTTP (Render requires a port) ──────────────────
-http.createServer((req, res) => {
+// ── Bot Command Listener (long polling) ──────────────────────
+// Listens for incoming messages sent to the bot.
+// Currently supported commands:
+//   "lobby light" → toggles /home/room1/lights/lobby (0 ↔ 1)
 
-  // ── Google Assistant → IFTTT → IoTMesh compatibility layer ──
-  // Isolated webhook: POST /iotmesh/control
-  // Body: { "room": "<room>", "device": "<device>", "action": "on"|"off" }
-  // Writes true/false to Firebase: controls/${room}/${device}
-  if (req.method === "POST" && req.url === "/iotmesh/control") {
-    let body = "";
+let botUpdateOffset = 0;  // tracks last processed Telegram update ID
 
-    req.on("data", (chunk) => { body += chunk.toString(); });
+async function processBotMessage(chatId, text) {
+  const cmd = text.trim().toLowerCase();
 
-    req.on("end", async () => {
-      try {
-        const { room, device, action } = JSON.parse(body);
+  if (cmd === "lobby light") {
+    try {
+      // Read current lobby light state from Firebase
+      const snap = await db.ref("/home/room1/lights/lobby").get();
+      const currentState = snap.exists() ? Number(snap.val()) : 0;
+      const newState = currentState === 1 ? 0 : 1;  // toggle
 
-        if (!room || !device || !action) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ success: false, error: "Missing required fields: room, device, action" }));
-          return;
-        }
+      // Write new state to Firebase
+      await db.ref("/home/room1/lights/lobby").set(newState);
 
-        if (action !== "on" && action !== "off") {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ success: false, error: "Invalid action. Must be 'on' or 'off'" }));
-          return;
-        }
+      const stateLabel = newState === 1 ? "ON 💡" : "OFF 🌑";
+      console.log(`💡 Lobby light toggled → ${stateLabel} (by chat ${chatId})`);
 
-        const value = action === "on";
-        await db.ref(`controls/${room}/${device}`).set(value);
-
-        console.log(`🎙️ IFTTT Control: controls/${room}/${device} → ${value}`);
-
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ success: true, room, device, action, value }));
-
-      } catch (e) {
-        console.error("❌ /iotmesh/control error:", e.message);
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ success: false, error: "Internal server error" }));
-      }
-    });
-
-    return; // Handled — do not fall through to keep-alive response
+      await sendTelegram(
+        chatId,
+        `<b>💡 IoTMesh — Lobby Light</b>\nLobby light turned <b>${stateLabel}</b>\nTime: <code>${new Date().toLocaleTimeString("en-IN", { hour12: false, timeZone: "Asia/Kolkata" })}</code>`
+      );
+    } catch (e) {
+      console.error("❌ Lobby light toggle error:", e.message);
+      await sendTelegram(chatId, "❌ Failed to toggle lobby light. Please try again.");
+    }
+    return;
   }
 
-  // ── Original keep-alive response (unchanged) ──────────────────
-  res.writeHead(200);
-  res.end("IoTMesh OK\n");
+  // Unknown command — ignore silently (no spam reply)
+  console.log(`💬 Unhandled bot message from ${chatId}: "${text}"`);
+}
 
-}).listen(process.env.PORT || 3000);
+async function pollBotUpdates() {
+  try {
+    const res = await axios.get(
+      `https://api.telegram.org/bot${TELEGRAM_TOKEN}/getUpdates`,
+      { params: { offset: botUpdateOffset, timeout: 30 }, timeout: 35000 }
+    );
+
+    const updates = res.data?.result || [];
+    for (const update of updates) {
+      // Always advance offset so we don't re-process
+      botUpdateOffset = update.update_id + 1;
+
+      const msg = update.message;
+      if (!msg || !msg.text) continue;   // ignore non-text updates
+
+      const chatId = String(msg.chat.id);
+      const text   = msg.text;
+
+      console.log(`📨 Bot message from ${chatId}: "${text}"`);
+      await processBotMessage(chatId, text);
+    }
+  } catch (e) {
+    // Timeout errors are normal with long polling — just keep going
+    if (e.code !== "ECONNABORTED" && e.code !== "ETIMEDOUT") {
+      console.error("❌ Bot polling error:", e.message);
+    }
+  }
+
+  // Schedule next poll immediately — creates a continuous loop
+  setImmediate(pollBotUpdates);
+}
+
+// ── Keep-alive HTTP (Render requires a port) ──────────────────
+http.createServer((_, res) => { res.writeHead(200); res.end("IoTMesh OK\n"); })
+  .listen(process.env.PORT || 3000);
 
 // ── Startup ───────────────────────────────────────────────────
 (async () => {
@@ -514,4 +536,8 @@ http.createServer((req, res) => {
   console.log("🌤️ Weather prediction started (every 10 min)");
   runWeatherPrediction();  // run once immediately on start
   setInterval(runWeatherPrediction, WEATHER_INTERVAL_MS);
+
+  // Start bot message listener (long polling)
+  console.log("🤖 Bot command listener started");
+  pollBotUpdates();
 })();
