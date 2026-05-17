@@ -433,36 +433,90 @@ async function checkSpecialIgnition() {
   }
 }
 
-// ── Bot Command Listener (long polling) ──────────────────────
-// Listens for incoming messages sent to the bot.
-// Currently supported commands:
-//   "lobby light" → toggles /home/room1/controls/lobbyLight (false ↔ true)
+// ================================================================
+//  Voice Command Listener (Telegram group → Firebase control)
+//  ── Authorized group: VOICE_GROUP_ID env var (set on Render)
+//  ── Commands sent by IFTTT or manually in IoTMesh voice group
+//  ── Does NOT affect the alert broadcasting system above
+// ================================================================
 
-let botUpdateOffset = 0;  // tracks last processed Telegram update ID
+// Authorized voice-control group chat ID (set as Render env var)
+// e.g.  VOICE_GROUP_ID=-1001234567890
+// If not set, private DMs to the bot are still processed.
+const VOICE_GROUP_ID = process.env.VOICE_GROUP_ID
+  ? String(process.env.VOICE_GROUP_ID)
+  : null;
 
-async function processBotMessage(chatId, text) {
-  const cmd = text.trim().toLowerCase();
+// ── Helper: current IST time string ──────────────────────────
+function nowIST() {
+  return new Date().toLocaleTimeString("en-IN", {
+    hour12: false,
+    timeZone: "Asia/Kolkata",
+  });
+}
 
-  if (cmd === "lobby light on" || cmd === "lobby light off") {
-    const newState = cmd === "lobby light on" ? true : false;
-    const stateLabel = newState === true ? "ON 💡" : "OFF 🌑";
-    try {
-      await db.ref("/home/room1/controls/lobbyLight").set(newState);
-      console.log(`💡 Lobby light → ${stateLabel} (by chat ${chatId})`);
+// ── Voice command map ─────────────────────────────────────────
+// match  : regex tested against trimmed, whitespace-normalised text (case-insensitive)
+// label  : human-readable name used in logs
+// handler: async (chatId) => void  — writes to Firebase + sends confirmation
+//
+// To add a new device, append another entry here — nothing else changes.
+const VOICE_COMMANDS = [
+  {
+    match:   /^lobby\s+light\s+on$/i,
+    label:   "Lobby Light ON",
+    handler: async (chatId) => {
+      await db.ref("/home/room1/lights/lobby").set(1);
+      console.log(`[VOICE] 💡 Lobby light → ON  (src: ${chatId})`);
       await sendTelegram(
         chatId,
-        `<b>💡 IoTMesh — Lobby Light</b>\nLobby light turned <b>${stateLabel}</b>\nTime: <code>${new Date().toLocaleTimeString("en-IN", { hour12: false, timeZone: "Asia/Kolkata" })}</code>`
+        `<b>💡 IoTMesh — Voice Control</b>\n` +
+        `Lobby light turned <b>ON 💡</b>\n` +
+        `Time: <code>${nowIST()}</code>`
       );
-    } catch (e) {
-      console.error("❌ Lobby light error:", e.message);
-      await sendTelegram(chatId, "❌ Failed to update lobby light. Please try again.");
-    }
+    },
+  },
+  {
+    match:   /^lobby\s+light\s+off$/i,
+    label:   "Lobby Light OFF",
+    handler: async (chatId) => {
+      await db.ref("/home/room1/lights/lobby").set(0);
+      console.log(`[VOICE] 💡 Lobby light → OFF (src: ${chatId})`);
+      await sendTelegram(
+        chatId,
+        `<b>💡 IoTMesh — Voice Control</b>\n` +
+        `Lobby light turned <b>OFF 🌑</b>\n` +
+        `Time: <code>${nowIST()}</code>`
+      );
+    },
+  },
+];
+
+// ── Process one incoming message ──────────────────────────────
+async function processVoiceCommand(chatId, senderName, text) {
+  // Normalise: trim edges + collapse internal whitespace
+  const normalized = text.trim().replace(/\s+/g, " ");
+
+  const entry = VOICE_COMMANDS.find((c) => c.match.test(normalized));
+
+  if (!entry) {
+    // Not a recognised voice command — log and move on, no reply
+    console.log(`[VOICE] ❓ No match from ${senderName} (${chatId}): "${normalized}"`);
     return;
   }
 
-  // Unknown command — ignore silently (no spam reply)
-  console.log(`💬 Unhandled bot message from ${chatId}: "${text}"`);
+  console.log(`[VOICE] ✅ Matched: "${entry.label}" — from ${senderName} (${chatId})`);
+
+  try {
+    await entry.handler(chatId);
+  } catch (e) {
+    console.error(`[VOICE] ❌ Handler error for "${entry.label}": ${e.message}`);
+    await sendTelegram(chatId, `❌ Failed to execute: <b>${entry.label}</b>. Please try again.`);
+  }
 }
+
+// ── Long-polling loop ─────────────────────────────────────────
+let botUpdateOffset = 0;  // tracks last processed Telegram update_id
 
 async function pollBotUpdates() {
   try {
@@ -472,27 +526,42 @@ async function pollBotUpdates() {
     );
 
     const updates = res.data?.result || [];
+
     for (const update of updates) {
-      // Always advance offset so we don't re-process
+      // Advance offset immediately — never re-process even if handler throws
       botUpdateOffset = update.update_id + 1;
 
       const msg = update.message;
-      if (!msg || !msg.text) continue;   // ignore non-text updates
+      if (!msg || !msg.text) continue;  // skip stickers, photos, service msgs, etc.
 
-      const chatId = String(msg.chat.id);
-      const text   = msg.text;
+      const fromChatId = String(msg.chat.id);
+      const chatType   = msg.chat.type;  // "private" | "group" | "supergroup"
+      const senderName = msg.from?.username
+        ? `@${msg.from.username}`
+        : (msg.from?.first_name || "unknown");
+      const text = msg.text;
 
-      console.log(`📨 Bot message from ${chatId}: "${text}"`);
-      await processBotMessage(chatId, text);
+      // ── Authorization gate ───────────────────────────────────
+      // Group/supergroup messages: must come from the authorised VOICE_GROUP_ID.
+      // Private messages (direct DM to the bot): always allowed.
+      if (VOICE_GROUP_ID && chatType !== "private" && fromChatId !== VOICE_GROUP_ID) {
+        console.log(`[VOICE] 🚫 Rejected msg from unauthorised chat ${fromChatId} (${chatType}): "${text}"`);
+        continue;
+      }
+
+      console.log(`[VOICE] 📨 chat: ${fromChatId} (${chatType}) | from: ${senderName} | "${text}"`);
+
+      await processVoiceCommand(fromChatId, senderName, text);
     }
+
   } catch (e) {
-    // Timeout errors are normal with long polling — just keep going
+    // ECONNABORTED / ETIMEDOUT are expected from long-poll — suppress them
     if (e.code !== "ECONNABORTED" && e.code !== "ETIMEDOUT") {
-      console.error("❌ Bot polling error:", e.message);
+      console.error(`[VOICE] ❌ Polling error: ${e.message}`);
     }
   }
 
-  // Schedule next poll immediately — creates a continuous loop
+  // Re-enter immediately; the 30 s server-side timeout is the natural throttle
   setImmediate(pollBotUpdates);
 }
 
