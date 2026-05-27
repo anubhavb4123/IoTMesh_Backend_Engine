@@ -244,6 +244,132 @@ async function runWeatherPrediction() {
   }
 }
 
+// ================================================================
+//  Automation Engine
+//  Reads rules from /home/room1/automations, evaluates conditions
+//  against live sensor data, and writes to /home/room1/controls.
+//  Runs server-side so automations work 24/7 without a browser.
+// ================================================================
+
+let automationRules = [];            // in-memory cache of rules
+let lastAutomationActions = {};      // dedup: ruleId -> JSON of last-executed actions
+let latestSensorSnapshot = null;     // latest sensor data for evaluation
+
+// ── Device key → Firebase control path mapping ───────────────
+// All control keys live flat under /home/room1/controls
+const CONTROL_PATH = "/home/room1/controls";
+
+// ── Watch automation rules from Firebase ─────────────────────
+function watchAutomationRules() {
+  db.ref("/home/room1/automations").on("value", (snap) => {
+    if (!snap.exists()) {
+      automationRules = [];
+      console.log("🤖 Automations: no rules found");
+      return;
+    }
+
+    const data = snap.val();
+    const rules = Object.values(data).map((rule) => ({
+      ...rule,
+      conditions: rule.conditions
+        ? (Array.isArray(rule.conditions) ? rule.conditions : Object.values(rule.conditions))
+        : [],
+      actions: rule.actions
+        ? (Array.isArray(rule.actions) ? rule.actions : Object.values(rule.actions))
+        : [],
+    }));
+
+    automationRules = rules;
+    console.log(`🤖 Automations: loaded ${rules.length} rule(s)`);
+
+    // Re-evaluate immediately with latest sensor data
+    if (latestSensorSnapshot) {
+      evaluateAutomations(latestSensorSnapshot);
+    }
+  });
+  console.log("👂 Watching /home/room1/automations");
+}
+
+// ── Evaluate a single condition against sensor data ──────────
+function evalCondition(condition, sensor) {
+  const raw = sensor[condition.sensor];
+  if (raw === undefined || raw === null) return false;
+
+  const sensorVal = (typeof raw === "boolean") ? raw : Number(raw);
+  let targetVal;
+  if (condition.value === "true") targetVal = true;
+  else if (condition.value === "false") targetVal = false;
+  else targetVal = Number(condition.value);
+
+  switch (condition.operator) {
+    case ">":  return sensorVal > targetVal;
+    case "<":  return sensorVal < targetVal;
+    case ">=": return sensorVal >= targetVal;
+    case "<=": return sensorVal <= targetVal;
+    case "==": return sensorVal == targetVal;
+    case "!=": return sensorVal != targetVal;
+    default:   return false;
+  }
+}
+
+// ── Evaluate all enabled rules and execute actions ───────────
+async function evaluateAutomations(sensor) {
+  for (const rule of automationRules) {
+    try {
+      if (!rule.enabled) continue;
+      if (!rule.conditions || rule.conditions.length === 0) continue;
+      if (!rule.actions || rule.actions.length === 0) continue;
+
+      const allMet = rule.conditions.every((c) => evalCondition(c, sensor));
+
+      if (allMet) {
+        // Build the control updates
+        const updates = {};
+        for (const a of rule.actions) {
+          updates[a.device] = (a.action === "on");
+        }
+
+        // Dedup — skip if we already executed the exact same actions for this rule
+        const actionKey = JSON.stringify(updates);
+        if (lastAutomationActions[rule.id] === actionKey) continue;
+
+        // Execute
+        await db.ref(CONTROL_PATH).update(updates);
+        lastAutomationActions[rule.id] = actionKey;
+
+        const actionDesc = Object.entries(updates)
+          .map(([dev, val]) => `${dev} → ${val ? "ON" : "OFF"}`)
+          .join(", ");
+
+        console.log(`🤖 Automation fired: "${rule.name || rule.id}" → ${actionDesc}`);
+
+        // Send Telegram notification for automation trigger
+        const time = new Date().toLocaleTimeString("en-IN", { hour12: false, timeZone: "Asia/Kolkata" });
+        const msg =
+          `<b>🤖 IoTMesh — Automation Triggered</b>\n` +
+          `Rule: <b>${rule.name || "Unnamed"}</b>\n` +
+          `Actions: <code>${actionDesc}</code>\n` +
+          `Time: <code>${time}</code>`;
+
+        await saveAlertLog("AUTOMATION", msg, "info", null);
+
+        const subs = await getSubscribers();
+        for (const id of subs) {
+          await sendTelegram(id, msg);
+          await new Promise(r => setTimeout(r, 300));
+        }
+      } else {
+        // Conditions no longer met — clear dedup so rule can fire again next time
+        if (lastAutomationActions[rule.id]) {
+          delete lastAutomationActions[rule.id];
+        }
+      }
+    } catch (e) {
+      console.error(`❌ Automation error for rule "${rule.name || rule.id}":`, e.message);
+    }
+  }
+}
+
 // ── Watch Firebase flags ──────────────────────────────────────
 function watchAlerts() {
   const ref = db.ref("/home/room1/alerts/flags");
@@ -285,6 +411,10 @@ function watchBatteryAndPower() {
     try {
       if (!snap.exists()) return;
       const sensor = snap.val();
+
+      // ── Automation engine: update snapshot & evaluate rules ──
+      latestSensorSnapshot = sensor;
+      evaluateAutomations(sensor);
 
       // ── Battery ──
       const percent = parseInt(sensor.batteryPercent);
@@ -388,7 +518,7 @@ function watchBatteryAndPower() {
       console.error("❌ Sensor listener error:", e.message);
     }
   });
-  console.log("👂 Watching /home/room1/sensor (battery + power + gas + humidity)");
+  console.log("👂 Watching /home/room1/sensor (battery + power + gas + humidity + automations)");
 }
 
 // ── Watch Special Ignition Trigger ────────────────────────────
@@ -609,6 +739,9 @@ http.createServer((_, res) => { res.writeHead(200); res.end("IoTMesh OK\n"); })
 
   // Watch battery & power via real-time Firebase listeners
   watchBatteryAndPower();
+
+  // Watch automation rules from Firebase and evaluate on sensor changes
+  watchAutomationRules();
 
   setInterval(checkSpecialIgnition, 3000);
 
