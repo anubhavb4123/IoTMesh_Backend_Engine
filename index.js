@@ -722,6 +722,65 @@ async function pollBotUpdates() {
   setImmediate(pollBotUpdates);
 }
 
+// ================================================================
+//  Security OTP — Password Reset via Telegram
+//  Listens for /security/otp requests from the Security page.
+//  Generates a 6-digit code, writes it to Firebase, sends to admin.
+// ================================================================
+
+function watchSecurityOtp() {
+  db.ref("/security/otp").on("value", async (snap) => {
+    try {
+      if (!snap.exists()) return;
+      const data = snap.val();
+
+      // Only process new requests
+      if (data.requested !== true) return;
+
+      // Generate 6-digit code
+      const code = String(Math.floor(100000 + Math.random() * 900000));
+      const expiresAt = Date.now() + 5 * 60 * 1000; // 5 minutes
+
+      console.log(`🔐 Security OTP requested for: ${data.targetKey || "unknown"}`);
+
+      // Write code back to Firebase (frontend will read this to verify)
+      await db.ref("/security/otp").set({
+        code,
+        expiresAt,
+        requested: false,
+        targetKey: data.targetKey || null,
+        timestamp: Date.now(),
+      });
+
+      // Send to admin Telegram
+      const adminSnap = await db.ref("/telegram/admin/chatId").get();
+      if (adminSnap.exists()) {
+        const adminChatId = adminSnap.val();
+        const time = new Date().toLocaleTimeString("en-IN", {
+          hour12: false,
+          timeZone: "Asia/Kolkata",
+        });
+
+        const msg =
+          `<b>🔐 IoTMesh — Security Code</b>\n` +
+          `Your password reset code:\n` +
+          `<code>  ${code}  </code>\n\n` +
+          `⏰ Expires in <b>5 minutes</b>\n` +
+          `⚠️ Do not share this code\n` +
+          `Time: <code>${time}</code>`;
+
+        await sendTelegram(adminChatId, msg);
+        console.log(`🔐 OTP sent to admin: ${adminChatId}`);
+      } else {
+        console.error("❌ OTP: No admin chat ID found");
+      }
+    } catch (e) {
+      console.error("❌ Security OTP error:", e.message);
+    }
+  });
+  console.log("👂 Watching /security/otp");
+}
+
 // ── Keep-alive HTTP (Render requires a port) ──────────────────
 http.createServer((_, res) => { res.writeHead(200); res.end("IoTMesh OK\n"); })
   .listen(process.env.PORT || 3000);
@@ -742,6 +801,9 @@ http.createServer((_, res) => { res.writeHead(200); res.end("IoTMesh OK\n"); })
 
   // Watch automation rules from Firebase and evaluate on sensor changes
   watchAutomationRules();
+
+  // Watch security OTP requests
+  watchSecurityOtp();
 
   setInterval(checkSpecialIgnition, 3000);
 
