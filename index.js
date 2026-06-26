@@ -756,13 +756,25 @@ async function uploadReleaseAsset({ uploadUrl, fileName, fileBuffer }) {
   return res.data;
 }
 // ── Firebase OTA write helpers ────────────────────────────────
-async function writeOtaLatest({ version, firmwareUrl, board, releaseNotes, uploadedAt }) {
+async function writeOtaLatest({ version, firmwareUrl, board, releaseNotes, uploadedAt, fileName, fileSize, releaseUrl }) {
   await db.ref("ota/latest").set({
     version,
     firmware_url: firmwareUrl,
     board,
     release_notes: releaseNotes,
     uploaded_at: uploadedAt,
+  });
+
+  // Also write to legacy ota/current for backward compatibility with older ESP32 firmware
+  await db.ref("ota/current").set({
+    active:     true,
+    version,
+    url:        firmwareUrl,
+    fileName,
+    fileSize,
+    timestamp:  uploadedAt,
+    board,
+    releaseUrl,
   });
 }
 async function pushOtaHistory({ fileName, fileSize, version, notes, board, uploadedAt, uploadedBy, firmwareUrl, status }) {
@@ -882,12 +894,21 @@ app.post("/api/firmware/upload", upload.single("file"), async (req, res) => {
     return handleGitHubError(err, "uploading release asset to GitHub", res);
   }
   const firmwareUrl = asset.browser_download_url;
-  // 4. Write ota/latest to Firebase
+  // 4. Write ota/latest & ota/current to Firebase
   try {
-    await writeOtaLatest({ version: cleanVersion, firmwareUrl, board: cleanBoard, releaseNotes: cleanNotes, uploadedAt });
-    console.log("[OTA Upload] ota/latest written to Firebase");
+    await writeOtaLatest({
+      version: cleanVersion,
+      firmwareUrl,
+      board: cleanBoard,
+      releaseNotes: cleanNotes,
+      uploadedAt,
+      fileName,
+      fileSize,
+      releaseUrl: release.html_url
+    });
+    console.log("[OTA Upload] ota/latest & ota/current written to Firebase");
   } catch (err) {
-    console.error("[OTA Upload] Firebase ota/latest write failed:", err.message);
+    console.error("[OTA Upload] Firebase write failed:", err.message);
     return res.status(207).json({ warning: "Uploaded to GitHub but Firebase update failed", firmwareUrl, version: cleanVersion, detail: err.message });
   }
   // 5. Push history record (non-fatal)
