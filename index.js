@@ -692,7 +692,24 @@ function watchSecurityOtp() {
 // ================================================================
 // ── Express setup ────────────────────────────────────────────
 const app = express();
-app.use(cors({ origin: ALLOWED_ORIGIN, methods: ["GET", "POST", "OPTIONS"] }));
+const allowedOrigins = [
+  ALLOWED_ORIGIN,
+  "http://localhost:8080",
+  "http://localhost:3000",
+  "http://localhost:5173",
+  "http://127.0.0.1:8080"
+];
+app.use(cors({
+  origin: function (origin, callback) {
+    if (!origin) return callback(null, true);
+    if (allowedOrigins.indexOf(origin) !== -1 || origin.startsWith("http://localhost:") || origin.startsWith("http://127.0.0.1:")) {
+      return callback(null, true);
+    }
+    callback(new Error("Not allowed by CORS"));
+  },
+  methods: ["GET", "POST", "OPTIONS"],
+  credentials: true
+}));
 app.use(express.json());
 // ── Multer: memory storage, 16 MB cap, .bin only ─────────────
 const upload = multer({
@@ -771,6 +788,33 @@ app.get("/api/firmware/latest", async (_req, res) => {
     res.status(500).json({ error: "Failed to read Firebase", detail: err.message });
   }
 });
+
+// Helper to print and return detailed GitHub API errors
+function handleGitHubError(err, phase, res) {
+  const status = err.response?.status || 502;
+  const data = err.response?.data || null;
+  const headers = err.response?.headers || null;
+  const message = err.message;
+  const stack = err.stack;
+
+  console.error(`\n[GitHub API Error] Phase: ${phase}`);
+  console.error(`- Status: ${status}`);
+  console.error(`- Message: ${message}`);
+  console.error("- Response Data:", JSON.stringify(data, null, 2));
+  console.error("- Response Headers:", JSON.stringify(headers, null, 2));
+  console.error(`- Stack Trace:\n${stack}\n`);
+
+  return res.status(status === "N/A" || typeof status !== "number" ? 502 : status).json({
+    error: `GitHub API error during ${phase}`,
+    phase,
+    message,
+    status,
+    data,
+    headers,
+    stack
+  });
+}
+
 // POST /api/firmware/upload — validate → GitHub Release → Firebase
 app.post("/api/firmware/upload", upload.single("file"), async (req, res) => {
   const startTime = Date.now();
@@ -798,6 +842,7 @@ app.post("/api/firmware/upload", upload.single("file"), async (req, res) => {
   const releaseTag = `v${cleanVersion}-${cleanBoard.toLowerCase()}`;
   const releaseName = `IoTMesh Firmware v${cleanVersion} (${cleanBoard})`;
   console.log(`[OTA Upload] File: ${fileName} (${(fileSize / 1024).toFixed(1)} KB) | v${cleanVersion} | ${cleanBoard}`);
+  
   // 2. Create GitHub Release
   let release;
   try {
@@ -812,19 +857,21 @@ app.post("/api/firmware/upload", upload.single("file"), async (req, res) => {
     if (err.response?.status === 422) {
       // Tag already exists — fetch the existing release
       try {
+        console.log(`[OTA Upload] Tag ${releaseTag} already exists, fetching release...`);
         const existing = await axios.get(
           `${GITHUB_API}/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/tags/${releaseTag}`,
           { headers: githubHeaders() }
         );
         release = existing.data;
+        console.log(`[OTA Upload] Existing release fetched: ${release.html_url}`);
       } catch (fetchErr) {
-        return res.status(500).json({ error: "GitHub release conflict", detail: err.message });
+        return handleGitHubError(fetchErr, "fetching existing GitHub release", res);
       }
     } else {
-      console.error("[OTA Upload] Release creation failed:", err.response?.data || err.message);
-      return res.status(500).json({ error: "Failed to create GitHub Release", detail: err.response?.data?.message || err.message });
+      return handleGitHubError(err, "creating GitHub release", res);
     }
   }
+  
   // 3. Upload .bin as release asset
   let asset;
   try {
@@ -832,8 +879,7 @@ app.post("/api/firmware/upload", upload.single("file"), async (req, res) => {
     asset = await uploadReleaseAsset({ uploadUrl: release.upload_url, fileName, fileBuffer });
     console.log(`[OTA Upload] Asset URL: ${asset.browser_download_url}`);
   } catch (err) {
-    console.error("[OTA Upload] Asset upload failed:", err.response?.data || err.message);
-    return res.status(500).json({ error: "Failed to upload asset to GitHub", detail: err.response?.data?.message || err.message });
+    return handleGitHubError(err, "uploading release asset to GitHub", res);
   }
   const firmwareUrl = asset.browser_download_url;
   // 4. Write ota/latest to Firebase
