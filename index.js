@@ -1,24 +1,39 @@
 // ================================================================
 //  IoTMesh — Render Backend (Node.js)
 //  Reads Firebase alert flags → sends Telegram to all subscribers
+//  Also serves OTA firmware upload API (GitHub Releases backed)
 // ================================================================
+require("dotenv").config();
 
-const admin = require("firebase-admin");
-const axios = require("axios");
-const http = require("http");
+const admin   = require("firebase-admin");
+const axios   = require("axios");
+const http    = require("http");
+const express = require("express");
+const cors    = require("cors");
+const multer  = require("multer");
+const path    = require("path");
 
 // ── Config (Render env vars) ──────────────────────────────────
 const TELEGRAM_TOKEN = process.env.TELEGRAM_TOKEN;
 const FIREBASE_URL = process.env.FIREBASE_URL;
-const SERVICE_ACCOUNT = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+const SERVICE_ACCOUNT = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT || "{}");
 
+// ── OTA / GitHub config (Render env vars) ────────────────────
+// GITHUB_TOKEN   — PAT with `repo` scope
+// GITHUB_OWNER   — GitHub username or org
+// GITHUB_REPO    — firmware release repo name
+// ALLOWED_ORIGIN — frontend URL for CORS (optional, defaults to *)
+const GITHUB_TOKEN   = process.env.GITHUB_TOKEN   || "";
+const GITHUB_OWNER   = process.env.GITHUB_OWNER   || "";
+const GITHUB_REPO    = process.env.GITHUB_REPO    || "";
+const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || "*";
+const GITHUB_API     = "https://api.github.com";
 // ── Firebase Admin ────────────────────────────────────────────
 admin.initializeApp({
   credential: admin.credential.cert(SERVICE_ACCOUNT),
   databaseURL: FIREBASE_URL,
 });
 const db = admin.database();
-
 // ── Alert config ──────────────────────────────────────────────
 const ALERT_CFG = {
   GAS: { emoji: "🚨", title: "Gas Alert", msgFn: (v) => `High gas level: ${v} PPM (threshold: 300 PPM)` },
@@ -29,27 +44,21 @@ const ALERT_CFG = {
   HUMIDITY: { emoji: "💧", title: "Humidity Alert", msgFn: (v) => `Humidity out of range: ${v}% (normal: 30–70%)` },
   WEATHER: { emoji: "🌦️", title: "Weather Update", msgFn: () => null },  // custom handler below
 };
-
 // ── Thresholds for monitoring ──────────────────────────────────
 const LOW_BATT_THRESHOLD = 20;   // %
 const HIGH_GAS_THRESHOLD = 300;  // PPM
 const HIGH_HUM_THRESHOLD = 70;   // %
 const LOW_HUM_THRESHOLD = 30;   // %
-
 // ── State for monitoring ───────────────────────────────────────
 let lastPowerState = null;
-
 // ── Weather prediction config ─────────────────────────────────
 // Interval: every 10 min, uses pressure readings from Firebase sensor path
 const WEATHER_INTERVAL_MS = 10 * 60 * 1000;   // 10 minutes
 const WEATHER_BUF_SIZE = 6;                 // 6 samples = 1 hour window
-
 let pressureBuf = [];   // circular buffer of {value, time}
 let lastPrediction = null; // dedup — only send on change
-
 // In-memory dedup state
 const sentState = {};
-
 // ── Telegram ──────────────────────────────────────────────────
 async function sendTelegram(chatId, message) {
   try {
@@ -61,13 +70,11 @@ async function sendTelegram(chatId, message) {
     console.error(`❌ Telegram ${chatId}: ${e.message}`);
   }
 }
-
 // ── Get all subscribers ───────────────────────────────────────
 async function getSubscribers() {
   const ids = [];
   const adminSnap = await db.ref("/telegram/admin/chatId").get();
   if (adminSnap.exists()) ids.push(String(adminSnap.val()));
-
   const metaSnap = await db.ref("/telegram/subscribers/meta/nextIndex").get();
   if (metaSnap.exists()) {
     const total = metaSnap.val();
@@ -78,7 +85,6 @@ async function getSubscribers() {
   }
   return [...new Set(ids)];
 }
-
 // ── Alert log helpers ────────────────────────────────────────
 function stripHtml(str) {
   return str
@@ -88,13 +94,11 @@ function stripHtml(str) {
     .replace(/&gt;/g, ">")
     .trim();
 }
-
 function getSeverity(type) {
   if (["GAS", "IGNITION"].includes(type)) return "critical";
   if (["POWER", "BATT", "HUMIDITY"].includes(type)) return "warning";
   return "info";
 }
-
 async function saveAlertLog(type, message, severity, sensorValue = null) {
   try {
     await db.ref("/home/room1/alerts/logs").push({
@@ -111,16 +115,13 @@ async function saveAlertLog(type, message, severity, sensorValue = null) {
     console.error("❌ saveAlertLog failed:", e.message);
   }
 }
-
 // ── Alert broadcast ───────────────────────────────────────────
 async function alertAll(type, data, timestamp) {
   const cfg = ALERT_CFG[type];
   if (!cfg) return;
-
   const time = timestamp
     ? new Date(timestamp).toLocaleTimeString("en-IN", { hour12: false, timeZone: "Asia/Kolkata" })
     : new Date().toLocaleTimeString("en-IN", { hour12: false, timeZone: "Asia/Kolkata" });
-
   let msg;
   if (type === "WEATHER") {
     // Special format: trend + prediction
@@ -137,11 +138,9 @@ async function alertAll(type, data, timestamp) {
       `${cfg.msgFn(value)}\n` +
       `Time: <code>${time}</code>`;
   }
-
   // Save to Firebase logs before sending Telegram
   const value = typeof data === "object" ? data.value : data;
   await saveAlertLog(type, msg, getSeverity(type), typeof value === "number" ? value : null);
-
   const subs = await getSubscribers();
   console.log(`📢 ${type}: alerting ${subs.length} subscribers`);
   for (const id of subs) {
@@ -149,7 +148,6 @@ async function alertAll(type, data, timestamp) {
     await new Promise(r => setTimeout(r, 300));
   }
 }
-
 // ── Weather prediction helpers ───────────────────────────────
 function getPrediction(trend) {
   if (trend <= -4) return "Strong Rain Prediction 🌧️⚠️";
@@ -158,7 +156,6 @@ function getPrediction(trend) {
   if (trend >= 3) return "Clear Weather ☀️";
   return "Slight Weather Change ⛅";
 }
-
 async function broadcastWeather(trend, prediction) {
   const trendStr = (trend >= 0 ? "+" : "") + trend.toFixed(1);
   const msg =
@@ -169,9 +166,7 @@ async function broadcastWeather(trend, prediction) {
     `🌦️ Prediction: <b>${prediction}</b>
 ` +
     `Time: <code>${new Date().toLocaleTimeString("en-IN", { hour12: false, timeZone: "Asia/Kolkata" })}</code>`;
-
   await saveAlertLog("WEATHER", msg, "info", null);
-
   const subs = await getSubscribers();
   console.log(`🌤️ Weather broadcast to ${subs.length} subscribers: ${prediction}`);
   for (const id of subs) {
@@ -179,7 +174,6 @@ async function broadcastWeather(trend, prediction) {
     await new Promise(r => setTimeout(r, 300));
   }
 }
-
 async function runWeatherPrediction() {
   try {
     // Read latest pressure from Firebase live sensor path
@@ -188,45 +182,35 @@ async function runWeatherPrediction() {
       console.log("⚠️ Weather: no pressure data yet");
       return;
     }
-
     const pressure = parseFloat(snap.val());
-
     // Validate — BMP180 range is roughly 300–1100 hPa
     if (isNaN(pressure) || pressure < 800 || pressure > 1100) {
       console.log(`⚠️ Weather: invalid pressure ${pressure}`);
       return;
     }
-
     // Push into circular buffer
     pressureBuf.push({ value: pressure, time: new Date().toISOString() });
     if (pressureBuf.length > WEATHER_BUF_SIZE) {
       pressureBuf.shift();   // remove oldest to keep size = 6
     }
-
     console.log(`🌡️ Pressure sample ${pressureBuf.length}/${WEATHER_BUF_SIZE} = ${pressure.toFixed(1)} hPa`);
-
     // Need full buffer before predicting
     if (pressureBuf.length < WEATHER_BUF_SIZE) {
       console.log(`⏳ Weather: filling buffer (${pressureBuf.length}/${WEATHER_BUF_SIZE})`);
       return;
     }
-
     const oldest = pressureBuf[0].value;
     const latest = pressureBuf[pressureBuf.length - 1].value;
     const trend = latest - oldest;
     const prediction = getPrediction(trend);
-
     console.log(`📊 Trend: ${trend >= 0 ? "+" : ""}${trend.toFixed(1)} hPa → ${prediction}`);
-
     // Only broadcast if prediction changed
     if (prediction === lastPrediction) {
       console.log("🔁 Same prediction, skipping broadcast");
       return;
     }
-
     lastPrediction = prediction;
     await broadcastWeather(trend, prediction);
-
     // Also write to Firebase so the frontend can display current weather
     await db.ref("/home/room1/weather").set({
       trend: parseFloat(trend.toFixed(2)),
@@ -238,27 +222,22 @@ async function runWeatherPrediction() {
       timestamp: admin.database.ServerValue.TIMESTAMP,
     });
     console.log("💾 Weather written to Firebase");
-
   } catch (e) {
     console.error("❌ Weather prediction error:", e.message);
   }
 }
-
 // ================================================================
 //  Automation Engine
 //  Reads rules from /home/room1/automations, evaluates conditions
 //  against live sensor data, and writes to /home/room1/controls.
 //  Runs server-side so automations work 24/7 without a browser.
 // ================================================================
-
 let automationRules = [];            // in-memory cache of rules
 let lastAutomationActions = {};      // dedup: ruleId -> JSON of last-executed actions
 let latestSensorSnapshot = null;     // latest sensor data for evaluation
-
 // ── Device key → Firebase control path mapping ───────────────
 // All control keys live flat under /home/room1/controls
 const CONTROL_PATH = "/home/room1/controls";
-
 // ── Watch automation rules from Firebase ─────────────────────
 function watchAutomationRules() {
   db.ref("/home/room1/automations").on("value", (snap) => {
@@ -267,7 +246,6 @@ function watchAutomationRules() {
       console.log("🤖 Automations: no rules found");
       return;
     }
-
     const data = snap.val();
     const rules = Object.values(data).map((rule) => ({
       ...rule,
@@ -278,10 +256,8 @@ function watchAutomationRules() {
         ? (Array.isArray(rule.actions) ? rule.actions : Object.values(rule.actions))
         : [],
     }));
-
     automationRules = rules;
     console.log(`🤖 Automations: loaded ${rules.length} rule(s)`);
-
     // Re-evaluate immediately with latest sensor data
     if (latestSensorSnapshot) {
       evaluateAutomations(latestSensorSnapshot);
@@ -289,18 +265,15 @@ function watchAutomationRules() {
   });
   console.log("👂 Watching /home/room1/automations");
 }
-
 // ── Evaluate a single condition against sensor data ──────────
 function evalCondition(condition, sensor) {
   const raw = sensor[condition.sensor];
   if (raw === undefined || raw === null) return false;
-
   const sensorVal = (typeof raw === "boolean") ? raw : Number(raw);
   let targetVal;
   if (condition.value === "true") targetVal = true;
   else if (condition.value === "false") targetVal = false;
   else targetVal = Number(condition.value);
-
   switch (condition.operator) {
     case ">": return sensorVal > targetVal;
     case "<": return sensorVal < targetVal;
@@ -311,7 +284,6 @@ function evalCondition(condition, sensor) {
     default: return false;
   }
 }
-
 // ── Evaluate all enabled rules and execute actions ───────────
 async function evaluateAutomations(sensor) {
   for (const rule of automationRules) {
@@ -319,30 +291,23 @@ async function evaluateAutomations(sensor) {
       if (!rule.enabled) continue;
       if (!rule.conditions || rule.conditions.length === 0) continue;
       if (!rule.actions || rule.actions.length === 0) continue;
-
       const allMet = rule.conditions.every((c) => evalCondition(c, sensor));
-
       if (allMet) {
         // Build the control updates
         const updates = {};
         for (const a of rule.actions) {
           updates[a.device] = (a.action === "on");
         }
-
         // Dedup — skip if we already executed the exact same actions for this rule
         const actionKey = JSON.stringify(updates);
         if (lastAutomationActions[rule.id] === actionKey) continue;
-
         // Execute
         await db.ref(CONTROL_PATH).update(updates);
         lastAutomationActions[rule.id] = actionKey;
-
         const actionDesc = Object.entries(updates)
           .map(([dev, val]) => `${dev} → ${val ? "ON" : "OFF"}`)
           .join(", ");
-
         console.log(`🤖 Automation fired: "${rule.name || rule.id}" → ${actionDesc}`);
-
         // Send Telegram notification for automation trigger
         const time = new Date().toLocaleTimeString("en-IN", { hour12: false, timeZone: "Asia/Kolkata" });
         const msg =
@@ -350,9 +315,7 @@ async function evaluateAutomations(sensor) {
           `Rule: <b>${rule.name || "Unnamed"}</b>\n` +
           `Actions: <code>${actionDesc}</code>\n` +
           `Time: <code>${time}</code>`;
-
         await saveAlertLog("AUTOMATION", msg, "info", null);
-
         const subs = await getSubscribers();
         for (const id of subs) {
           await sendTelegram(id, msg);
@@ -369,19 +332,15 @@ async function evaluateAutomations(sensor) {
     }
   }
 }
-
 // ── Watch Firebase flags ──────────────────────────────────────
 function watchAlerts() {
   const ref = db.ref("/home/room1/alerts/flags");
-
   const handle = async (snap) => {
     const type = snap.key?.toUpperCase();
     const data = snap.val();
     if (!type || !data) return;
-
     // IGNITION is handled exclusively via /home/special/ignition
     if (type === "IGNITION") return;
-
     if (data.active === true && !sentState[type]) {
       sentState[type] = true;
       // Pass full data object so WEATHER handler can access trend + prediction
@@ -392,12 +351,10 @@ function watchAlerts() {
       console.log(`✅ Cleared: ${type}`);
     }
   };
-
   ref.on("child_added", handle);
   ref.on("child_changed", handle);
   console.log("👂 Watching /home/room1/alerts/flags");
 }
-
 // ── Watch battery, power, gas & humidity from /home/room1/sensor ─
 // Single listener on the sensor path the ESP updates.
 // Tracks previous values — alerts only fire on actual change.
@@ -405,26 +362,21 @@ let lastBatteryPercent = null;   // dedup battery alerts
 let batteryAlertActive = false;  // tracks if low-batt flag is set
 let gasAlertActive = false;  // tracks if high-gas flag is set
 let humidityAlertActive = false; // tracks if humidity-out-of-range flag is set
-
 function watchBatteryAndPower() {
   db.ref("/home/room1/sensor").on("value", async (snap) => {
     try {
       if (!snap.exists()) return;
       const sensor = snap.val();
-
       // ── Automation engine: update snapshot & evaluate rules ──
       latestSensorSnapshot = sensor;
       evaluateAutomations(sensor);
-
       // ── Battery ──
       const percent = parseInt(sensor.batteryPercent);
       const voltage = sensor.batteryVoltage != null
         ? parseFloat(sensor.batteryVoltage).toFixed(1)
         : "—";
-
       if (!isNaN(percent) && percent !== lastBatteryPercent) {
         lastBatteryPercent = percent;
-
         if (percent <= LOW_BATT_THRESHOLD && !batteryAlertActive) {
           batteryAlertActive = true;
           await db.ref("/home/room1/alerts/flags/BATT").set({
@@ -444,7 +396,6 @@ function watchBatteryAndPower() {
           console.log(`🔋 Battery recovered: ${percent}%`);
         }
       }
-
       // ── Power ──
       const power = parseInt(sensor.power);
       if (!isNaN(power)) {
@@ -468,7 +419,6 @@ function watchBatteryAndPower() {
         }
         lastPowerState = power;
       }
-
       // ── Gas ──
       const gas = parseFloat(sensor.gas);
       if (!isNaN(gas)) {
@@ -490,7 +440,6 @@ function watchBatteryAndPower() {
           console.log(`✅ Gas cleared: ${gas.toFixed(1)} PPM`);
         }
       }
-
       // ── Humidity ──
       const humidity = parseFloat(sensor.humidity);
       if (!isNaN(humidity)) {
@@ -513,70 +462,54 @@ function watchBatteryAndPower() {
           console.log(`✅ Humidity recovered: ${humidity.toFixed(1)}%`);
         }
       }
-
     } catch (e) {
       console.error("❌ Sensor listener error:", e.message);
     }
   });
   console.log("👂 Watching /home/room1/sensor (battery + power + gas + humidity + automations)");
 }
-
 // ── Watch Special Ignition Trigger ────────────────────────────
 let lastIgnitionState = 0;
-
 async function checkSpecialIgnition() {
   try {
     const ref = db.ref("/special/ignition");
     const snap = await ref.get();
-
     if (!snap.exists()) return;
-
     const value = Number(snap.val());
-
     // Trigger ONLY when 0 → 1
     if (value === 1 && lastIgnitionState !== 1) {
       console.log("🔥 Special Ignition Triggered!");
-
       const msg =
         `<b>🔥 IoTMesh — Emergency Ignition</b>\n` +
         `Special ignition triggered manually\n` +
         `Time: <code>${new Date().toLocaleTimeString("en-IN", { hour12: false, timeZone: "Asia/Kolkata" })}</code>`;
-
       await saveAlertLog("IGNITION", msg, "critical", null);
-
       const subs = await getSubscribers();
       console.log(`📢 IGNITION: alerting ${subs.length} subscribers`);
-
       for (const id of subs) {
         await sendTelegram(id, msg);
         await new Promise(r => setTimeout(r, 300));
       }
-
       // Reset after trigger
       await ref.set(0);
     }
-
     lastIgnitionState = value;
-
   } catch (e) {
     console.error("❌ Ignition check error:", e.message);
   }
 }
-
 // ================================================================
 //  Voice Command Listener (Telegram group → Firebase control)
 //  ── Authorized group: VOICE_GROUP_ID env var (set on Render)
 //  ── Commands sent by IFTTT or manually in IoTMesh voice group
 //  ── Does NOT affect the alert broadcasting system above
 // ================================================================
-
 // Authorized voice-control group chat ID (set as Render env var)
 // e.g.  VOICE_GROUP_ID=-1001234567890
 // If not set, private DMs to the bot are still processed.
 const VOICE_GROUP_ID = process.env.VOICE_GROUP_ID
   ? String(process.env.VOICE_GROUP_ID)
   : null;
-
 // ── Helper: current IST time string ──────────────────────────
 function nowIST() {
   return new Date().toLocaleTimeString("en-IN", {
@@ -584,7 +517,6 @@ function nowIST() {
     timeZone: "Asia/Kolkata",
   });
 }
-
 // ── Voice command map ─────────────────────────────────────────
 // match  : regex tested against trimmed, whitespace-normalised text (case-insensitive)
 // label  : human-readable name used in logs
@@ -621,22 +553,17 @@ const VOICE_COMMANDS = [
     },
   },
 ];
-
 // ── Process one incoming message ──────────────────────────────
 async function processVoiceCommand(chatId, senderName, text) {
   // Normalise: trim edges + collapse internal whitespace
   const normalized = text.trim().replace(/\s+/g, " ");
-
   const entry = VOICE_COMMANDS.find((c) => c.match.test(normalized));
-
   if (!entry) {
     // Not a recognised voice command — log and move on, no reply
     console.log(`[VOICE] ❓ No match from ${senderName} (${chatId}): "${normalized}"`);
     return;
   }
-
   console.log(`[VOICE] ✅ Matched: "${entry.label}" — from ${senderName} (${chatId})`);
-
   try {
     await entry.handler(chatId);
   } catch (e) {
@@ -644,11 +571,9 @@ async function processVoiceCommand(chatId, senderName, text) {
     await sendTelegram(chatId, `❌ Failed to execute: <b>${entry.label}</b>. Please try again.`);
   }
 }
-
 // -- Long-polling loop -------------------------------------------
 let botUpdateOffset = 0;     // tracks last processed Telegram update_id
 let pollActive = false; // single-instance guard -- prevents overlap on Render redeploys
-
 // Clears any registered webhook before starting long-polling.
 // Webhook + getUpdates at the same time = 409 Conflict.
 async function clearWebhook() {
@@ -662,48 +587,37 @@ async function clearWebhook() {
     console.error(`[VOICE] deleteWebhook failed (non-fatal): ${e.message}`);
   }
 }
-
 async function pollBotUpdates() {
   // Guard: prevent two concurrent getUpdates calls on fast Render redeploys
   if (pollActive) return;
   pollActive = true;
-
   try {
     const res = await axios.get(
       `https://api.telegram.org/bot${TELEGRAM_TOKEN}/getUpdates`,
       { params: { offset: botUpdateOffset, timeout: 30 }, timeout: 35000 }
     );
-
     const updates = res.data?.result || [];
-
     for (const update of updates) {
       // Advance offset first -- never re-process even if handler throws
       botUpdateOffset = update.update_id + 1;
-
       const msg = update.message;
       if (!msg || !msg.text) continue;
-
       const fromChatId = String(msg.chat.id);
       const chatType = msg.chat.type;
       const senderName = msg.from?.username
         ? `@${msg.from.username}`
         : (msg.from?.first_name || "unknown");
       const text = msg.text;
-
       // Authorization gate: only accept group msgs from VOICE_GROUP_ID; DMs always pass
       if (VOICE_GROUP_ID && chatType !== "private" && fromChatId !== VOICE_GROUP_ID) {
         console.log(`[VOICE] REJECTED from unauthorised chat ${fromChatId} (${chatType}): "${text}"`);
         continue;
       }
-
       console.log(`[VOICE] INCOMING | chat: ${fromChatId} (${chatType}) | from: ${senderName} | "${text}"`);
-
       await processVoiceCommand(fromChatId, senderName, text);
     }
-
   } catch (e) {
     const status = e.response?.status;
-
     if (e.code === "ECONNABORTED" || e.code === "ETIMEDOUT") {
       // Normal long-poll expiry -- loop silently
     } else if (status === 409) {
@@ -717,32 +631,25 @@ async function pollBotUpdates() {
       console.error(`[VOICE] Polling error: ${e.message}`);
     }
   }
-
   pollActive = false;
   setImmediate(pollBotUpdates);
 }
-
 // ================================================================
 //  Security OTP — Password Reset via Telegram
 //  Listens for /security/otp requests from the Security page.
 //  Generates a 6-digit code, writes it to Firebase, sends to admin.
 // ================================================================
-
 function watchSecurityOtp() {
   db.ref("/security/otp").on("value", async (snap) => {
     try {
       if (!snap.exists()) return;
       const data = snap.val();
-
       // Only process new requests
       if (data.requested !== true) return;
-
       // Generate 6-digit code
       const code = String(Math.floor(100000 + Math.random() * 900000));
       const expiresAt = Date.now() + 5 * 60 * 1000; // 5 minutes
-
       console.log(`🔐 Security OTP requested for: ${data.targetKey || "unknown"}`);
-
       // Write code back to Firebase (frontend will read this to verify)
       await db.ref("/security/otp").set({
         code,
@@ -751,7 +658,6 @@ function watchSecurityOtp() {
         targetKey: data.targetKey || null,
         timestamp: Date.now(),
       });
-
       // Send to admin Telegram
       const adminSnap = await db.ref("/telegram/admin/chatId").get();
       if (adminSnap.exists()) {
@@ -760,7 +666,6 @@ function watchSecurityOtp() {
           hour12: false,
           timeZone: "Asia/Kolkata",
         });
-
         const msg =
           `<b>🔐 IoTMesh — Security Code</b>\n` +
           `Your password reset code:\n` +
@@ -768,7 +673,6 @@ function watchSecurityOtp() {
           `⏰ Expires in <b>5 minutes</b>\n` +
           `⚠️ Do not share this code\n` +
           `Time: <code>${time}</code>`;
-
         await sendTelegram(adminChatId, msg);
         console.log(`🔐 OTP sent to admin: ${adminChatId}`);
       } else {
@@ -780,11 +684,190 @@ function watchSecurityOtp() {
   });
   console.log("👂 Watching /security/otp");
 }
-
+// ================================================================
+//  OTA Firmware Upload API  (Express + Multer)
+//  POST /api/firmware/upload  — upload .bin → GitHub Release → Firebase
+//  GET  /api/firmware/latest  — proxy read of ota/latest from Firebase
+//  GET  /health               — Render health check
+// ================================================================
+// ── Express setup ────────────────────────────────────────────
+const app = express();
+app.use(cors({ origin: ALLOWED_ORIGIN, methods: ["GET", "POST", "OPTIONS"] }));
+app.use(express.json());
+// ── Multer: memory storage, 16 MB cap, .bin only ─────────────
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 16 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (path.extname(file.originalname).toLowerCase() !== ".bin") {
+      return cb(new Error("Only .bin firmware files are accepted"));
+    }
+    cb(null, true);
+  },
+});
+// ── GitHub helpers ────────────────────────────────────────────
+function githubHeaders(extra = {}) {
+  return {
+    Authorization: `Bearer ${GITHUB_TOKEN}`,
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    ...extra,
+  };
+}
+async function createGitHubRelease({ tag, name, body }) {
+  const res = await axios.post(
+    `${GITHUB_API}/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases`,
+    { tag_name: tag, target_commitish: "main", name, body, draft: false, prerelease: false },
+    { headers: githubHeaders({ "Content-Type": "application/json" }) }
+  );
+  return res.data;
+}
+async function uploadReleaseAsset({ uploadUrl, fileName, fileBuffer }) {
+  const cleanUrl = uploadUrl.replace(/\{.*\}$/, "");
+  const res = await axios.post(
+    `${cleanUrl}?name=${encodeURIComponent(fileName)}`,
+    fileBuffer,
+    {
+      headers: githubHeaders({
+        "Content-Type": "application/octet-stream",
+        "Content-Length": fileBuffer.length,
+      }),
+      maxBodyLength: Infinity,
+      maxContentLength: Infinity,
+    }
+  );
+  return res.data;
+}
+// ── Firebase OTA write helpers ────────────────────────────────
+async function writeOtaLatest({ version, firmwareUrl, board, releaseNotes, uploadedAt }) {
+  await db.ref("ota/latest").set({
+    version,
+    firmware_url: firmwareUrl,
+    board,
+    release_notes: releaseNotes,
+    uploaded_at: uploadedAt,
+  });
+}
+async function pushOtaHistory({ fileName, fileSize, version, notes, board, uploadedAt, uploadedBy, firmwareUrl, status }) {
+  const newRef = db.ref("ota/history").push();
+  await newRef.set({ fileName, fileSize, version, notes, board, uploadedAt, uploadedBy, firmwareUrl, status });
+  return newRef.key;
+}
+// ── Routes ────────────────────────────────────────────────────
+// Health check
+app.get("/health", (_req, res) => {
+  res.json({ status: "ok", service: "IoTMesh Backend", timestamp: Date.now() });
+});
+// Keep-alive root (Render ping compatibility)
+app.get("/", (_req, res) => res.send("IoTMesh OK\n"));
+// GET /api/firmware/latest — proxy Firebase ota/latest
+app.get("/api/firmware/latest", async (_req, res) => {
+  try {
+    const snap = await db.ref("ota/latest").once("value");
+    if (!snap.exists()) return res.status(404).json({ error: "No firmware deployed yet" });
+    res.json({ success: true, data: snap.val() });
+  } catch (err) {
+    console.error("[OTA] GET /api/firmware/latest error:", err.message);
+    res.status(500).json({ error: "Failed to read Firebase", detail: err.message });
+  }
+});
+// POST /api/firmware/upload — validate → GitHub Release → Firebase
+app.post("/api/firmware/upload", upload.single("file"), async (req, res) => {
+  const startTime = Date.now();
+  console.log("\n[OTA Upload] ── New request ───────────────────────────");
+  // 1. Validate required fields
+  const { version, board, notes = "", uploadedBy = "Unknown" } = req.body;
+  if (!req.file) return res.status(400).json({ error: "No file uploaded" });
+  if (!version || !/^\d+\.\d+\.\d+$/.test(version.trim())) {
+    return res.status(400).json({ error: "Invalid version format. Use semantic versioning (e.g. 2.1.0)" });
+  }
+  if (!board || !["ESP32", "ESP8266"].includes(board.trim())) {
+    return res.status(400).json({ error: "Invalid board. Must be ESP32 or ESP8266" });
+  }
+  if (!GITHUB_TOKEN || !GITHUB_OWNER || !GITHUB_REPO) {
+    console.error("[OTA Upload] Missing GitHub env vars");
+    return res.status(500).json({ error: "Server GitHub configuration missing" });
+  }
+  const cleanVersion = version.trim();
+  const cleanBoard = board.trim();
+  const cleanNotes = notes.trim();
+  const fileName = req.file.originalname;
+  const fileSize = req.file.size;
+  const fileBuffer = req.file.buffer;
+  const uploadedAt = Date.now();
+  const releaseTag = `v${cleanVersion}-${cleanBoard.toLowerCase()}`;
+  const releaseName = `IoTMesh Firmware v${cleanVersion} (${cleanBoard})`;
+  console.log(`[OTA Upload] File: ${fileName} (${(fileSize / 1024).toFixed(1)} KB) | v${cleanVersion} | ${cleanBoard}`);
+  // 2. Create GitHub Release
+  let release;
+  try {
+    console.log(`[OTA Upload] Creating GitHub Release: ${releaseTag}`);
+    release = await createGitHubRelease({
+      tag: releaseTag,
+      name: releaseName,
+      body: cleanNotes || `IoTMesh firmware ${cleanVersion} for ${cleanBoard}`,
+    });
+    console.log(`[OTA Upload] Release created: ${release.html_url}`);
+  } catch (err) {
+    if (err.response?.status === 422) {
+      // Tag already exists — fetch the existing release
+      try {
+        const existing = await axios.get(
+          `${GITHUB_API}/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/tags/${releaseTag}`,
+          { headers: githubHeaders() }
+        );
+        release = existing.data;
+      } catch (fetchErr) {
+        return res.status(500).json({ error: "GitHub release conflict", detail: err.message });
+      }
+    } else {
+      console.error("[OTA Upload] Release creation failed:", err.response?.data || err.message);
+      return res.status(500).json({ error: "Failed to create GitHub Release", detail: err.response?.data?.message || err.message });
+    }
+  }
+  // 3. Upload .bin as release asset
+  let asset;
+  try {
+    console.log(`[OTA Upload] Uploading ${fileName} to release...`);
+    asset = await uploadReleaseAsset({ uploadUrl: release.upload_url, fileName, fileBuffer });
+    console.log(`[OTA Upload] Asset URL: ${asset.browser_download_url}`);
+  } catch (err) {
+    console.error("[OTA Upload] Asset upload failed:", err.response?.data || err.message);
+    return res.status(500).json({ error: "Failed to upload asset to GitHub", detail: err.response?.data?.message || err.message });
+  }
+  const firmwareUrl = asset.browser_download_url;
+  // 4. Write ota/latest to Firebase
+  try {
+    await writeOtaLatest({ version: cleanVersion, firmwareUrl, board: cleanBoard, releaseNotes: cleanNotes, uploadedAt });
+    console.log("[OTA Upload] ota/latest written to Firebase");
+  } catch (err) {
+    console.error("[OTA Upload] Firebase ota/latest write failed:", err.message);
+    return res.status(207).json({ warning: "Uploaded to GitHub but Firebase update failed", firmwareUrl, version: cleanVersion, detail: err.message });
+  }
+  // 5. Push history record (non-fatal)
+  let historyId;
+  try {
+    historyId = await pushOtaHistory({ fileName, fileSize, version: cleanVersion, notes: cleanNotes, board: cleanBoard, uploadedAt, uploadedBy, firmwareUrl, status: "deployed" });
+  } catch (err) {
+    console.warn("[OTA Upload] History push failed (non-fatal):", err.message);
+  }
+  console.log(`[OTA Upload] ✅ Done in ${Date.now() - startTime}ms\n`);
+  return res.status(200).json({
+    success: true, version: cleanVersion, board: cleanBoard, firmwareUrl,
+    releaseUrl: release.html_url, releaseTag, fileName, fileSize,
+    notes: cleanNotes, uploadedAt, historyId: historyId || null,
+  });
+});
+// Global multer error handler
+app.use((err, _req, res, _next) => {
+  console.error("[Server Error]", err.message);
+  if (err.code === "LIMIT_FILE_SIZE") return res.status(413).json({ error: "File too large. Max 16 MB." });
+  res.status(400).json({ error: err.message || "Unexpected error" });
+});
 // ── Keep-alive HTTP (Render requires a port) ──────────────────
-http.createServer((_, res) => { res.writeHead(200); res.end("IoTMesh OK\n"); })
-  .listen(process.env.PORT || 3000);
-
+app.listen(process.env.PORT || 3000, () => {
+  console.log(`🌐 HTTP server listening on port ${process.env.PORT || 3000}`);
+});
 // ── Startup ───────────────────────────────────────────────────
 (async () => {
   console.log("🚀 IoTMesh backend starting...");
@@ -795,18 +878,13 @@ http.createServer((_, res) => { res.writeHead(200); res.end("IoTMesh OK\n"); })
     );
   }
   watchAlerts();
-
   // Watch battery & power via real-time Firebase listeners
   watchBatteryAndPower();
-
   // Watch automation rules from Firebase and evaluate on sensor changes
   watchAutomationRules();
-
   // Watch security OTP requests
   watchSecurityOtp();
-
   setInterval(checkSpecialIgnition, 3000);
-
   setInterval(async () => {
     try {
       await axios.get(`https://iotmesh-telegram-alerts-service.onrender.com`);
@@ -815,12 +893,10 @@ http.createServer((_, res) => { res.writeHead(200); res.end("IoTMesh OK\n"); })
       console.log("❌ Self ping failed");
     }
   }, 5 * 60 * 1000); // 5 min
-
   // Start weather prediction loop — runs every 10 minutes
   console.log("🌤️ Weather prediction started (every 10 min)");
   runWeatherPrediction();  // run once immediately on start
   setInterval(runWeatherPrediction, WEATHER_INTERVAL_MS);
-
   // Start bot message listener (long polling)
   console.log("🤖 Bot command listener started");
   pollBotUpdates();
