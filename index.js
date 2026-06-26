@@ -1,32 +1,16 @@
 // ================================================================
 //  IoTMesh — Render Backend (Node.js)
 //  Reads Firebase alert flags → sends Telegram to all subscribers
-//  Also serves OTA firmware upload API (GitHub Releases backed)
 // ================================================================
 
-const admin   = require("firebase-admin");
-const axios   = require("axios");
-const http    = require("http");
-const express = require("express");
-const cors    = require("cors");
-const multer  = require("multer");
-const path    = require("path");
+const admin = require("firebase-admin");
+const axios = require("axios");
+const http = require("http");
 
 // ── Config (Render env vars) ──────────────────────────────────
-const TELEGRAM_TOKEN     = process.env.TELEGRAM_TOKEN;
-const FIREBASE_URL       = process.env.FIREBASE_URL;
-const SERVICE_ACCOUNT    = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
-
-// ── OTA / GitHub config (Render env vars) ────────────────────
-// GITHUB_TOKEN  — PAT with `repo` scope
-// GITHUB_OWNER  — GitHub username or org
-// GITHUB_REPO   — firmware release repo name
-// ALLOWED_ORIGIN — frontend URL for CORS (optional, defaults to *)
-const GITHUB_TOKEN   = process.env.GITHUB_TOKEN   || "";
-const GITHUB_OWNER   = process.env.GITHUB_OWNER   || "";
-const GITHUB_REPO    = process.env.GITHUB_REPO    || "";
-const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || "*";
-const GITHUB_API     = "https://api.github.com";
+const TELEGRAM_TOKEN = process.env.TELEGRAM_TOKEN;
+const FIREBASE_URL = process.env.FIREBASE_URL;
+const SERVICE_ACCOUNT = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
 
 // ── Firebase Admin ────────────────────────────────────────────
 admin.initializeApp({
@@ -37,20 +21,20 @@ const db = admin.database();
 
 // ── Alert config ──────────────────────────────────────────────
 const ALERT_CFG = {
-  GAS:      { emoji: "🚨", title: "Gas Alert",      msgFn: (v) => `High gas level: ${v} PPM (threshold: 300 PPM)` },
-  DOOR:     { emoji: "🚪", title: "Door Alert",     msgFn: () => `Door has been opened` },
-  POWER:    { emoji: "⚡", title: "Power Alert",    msgFn: (v) => `Power switched to ${v == 0 ? "Inverter 🔋" : "Grid 🔌"}` },
-  BATT:     { emoji: "🔋", title: "Battery Alert",  msgFn: (v) => `Low battery: ${v}%` },
+  GAS: { emoji: "🚨", title: "Gas Alert", msgFn: (v) => `High gas level: ${v} PPM (threshold: 300 PPM)` },
+  DOOR: { emoji: "🚪", title: "Door Alert", msgFn: () => `Door has been opened` },
+  POWER: { emoji: "⚡", title: "Power Alert", msgFn: (v) => `Power switched to ${v == 0 ? "Inverter 🔋" : "Grid 🔌"}` },
+  BATT: { emoji: "🔋", title: "Battery Alert", msgFn: (v) => `Low battery: ${v}%` },
   IGNITION: { emoji: "🔥", title: "Ignition Fired", msgFn: () => `Admin triggered ignition sequence` },
   HUMIDITY: { emoji: "💧", title: "Humidity Alert", msgFn: (v) => `Humidity out of range: ${v}% (normal: 30–70%)` },
-  WEATHER:  { emoji: "🌦️", title: "Weather Update", msgFn: () => null },  // custom handler below
+  WEATHER: { emoji: "🌦️", title: "Weather Update", msgFn: () => null },  // custom handler below
 };
 
 // ── Thresholds for monitoring ──────────────────────────────────
-const LOW_BATT_THRESHOLD  = 20;   // %
-const HIGH_GAS_THRESHOLD  = 300;  // PPM
-const HIGH_HUM_THRESHOLD  = 70;   // %
-const LOW_HUM_THRESHOLD   = 30;   // %
+const LOW_BATT_THRESHOLD = 20;   // %
+const HIGH_GAS_THRESHOLD = 300;  // PPM
+const HIGH_HUM_THRESHOLD = 70;   // %
+const LOW_HUM_THRESHOLD = 30;   // %
 
 // ── State for monitoring ───────────────────────────────────────
 let lastPowerState = null;
@@ -318,13 +302,13 @@ function evalCondition(condition, sensor) {
   else targetVal = Number(condition.value);
 
   switch (condition.operator) {
-    case ">":  return sensorVal > targetVal;
-    case "<":  return sensorVal < targetVal;
+    case ">": return sensorVal > targetVal;
+    case "<": return sensorVal < targetVal;
     case ">=": return sensorVal >= targetVal;
     case "<=": return sensorVal <= targetVal;
     case "==": return sensorVal == targetVal;
     case "!=": return sensorVal != targetVal;
-    default:   return false;
+    default: return false;
   }
 }
 
@@ -419,7 +403,7 @@ function watchAlerts() {
 // Tracks previous values — alerts only fire on actual change.
 let lastBatteryPercent = null;   // dedup battery alerts
 let batteryAlertActive = false;  // tracks if low-batt flag is set
-let gasAlertActive     = false;  // tracks if high-gas flag is set
+let gasAlertActive = false;  // tracks if high-gas flag is set
 let humidityAlertActive = false; // tracks if humidity-out-of-range flag is set
 
 function watchBatteryAndPower() {
@@ -609,8 +593,8 @@ function nowIST() {
 // To add a new device, append another entry here — nothing else changes.
 const VOICE_COMMANDS = [
   {
-    match:   /^lobby\s+light\s+on$/i,
-    label:   "Lobby Light ON",
+    match: /^lobby\s+light\s+on$/i,
+    label: "Lobby Light ON",
     handler: async (chatId) => {
       await db.ref("/home/room1/lights/lobby").set(1);
       console.log(`[VOICE] 💡 Lobby light → ON  (src: ${chatId})`);
@@ -623,8 +607,8 @@ const VOICE_COMMANDS = [
     },
   },
   {
-    match:   /^lobby\s+light\s+off$/i,
-    label:   "Lobby Light OFF",
+    match: /^lobby\s+light\s+off$/i,
+    label: "Lobby Light OFF",
     handler: async (chatId) => {
       await db.ref("/home/room1/lights/lobby").set(0);
       console.log(`[VOICE] 💡 Lobby light → OFF (src: ${chatId})`);
@@ -663,7 +647,7 @@ async function processVoiceCommand(chatId, senderName, text) {
 
 // -- Long-polling loop -------------------------------------------
 let botUpdateOffset = 0;     // tracks last processed Telegram update_id
-let pollActive      = false; // single-instance guard -- prevents overlap on Render redeploys
+let pollActive = false; // single-instance guard -- prevents overlap on Render redeploys
 
 // Clears any registered webhook before starting long-polling.
 // Webhook + getUpdates at the same time = 409 Conflict.
@@ -700,7 +684,7 @@ async function pollBotUpdates() {
       if (!msg || !msg.text) continue;
 
       const fromChatId = String(msg.chat.id);
-      const chatType   = msg.chat.type;
+      const chatType = msg.chat.type;
       const senderName = msg.from?.username
         ? `@${msg.from.username}`
         : (msg.from?.first_name || "unknown");
@@ -797,215 +781,9 @@ function watchSecurityOtp() {
   console.log("👂 Watching /security/otp");
 }
 
-// ================================================================
-//  OTA Firmware Upload API  (Express + Multer)
-//  POST /api/firmware/upload  — upload .bin → GitHub Release → Firebase
-//  GET  /api/firmware/latest  — proxy read of ota/latest from Firebase
-//  GET  /health               — Render health check
-// ================================================================
-
-// ── Express setup ────────────────────────────────────────────
-const app = express();
-app.use(cors({ origin: ALLOWED_ORIGIN, methods: ["GET", "POST", "OPTIONS"] }));
-app.use(express.json());
-
-// ── Multer: memory storage, 16 MB cap, .bin only ─────────────
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 16 * 1024 * 1024 },
-  fileFilter: (_req, file, cb) => {
-    if (path.extname(file.originalname).toLowerCase() !== ".bin") {
-      return cb(new Error("Only .bin firmware files are accepted"));
-    }
-    cb(null, true);
-  },
-});
-
-// ── GitHub helpers ────────────────────────────────────────────
-function githubHeaders(extra = {}) {
-  return {
-    Authorization: `Bearer ${GITHUB_TOKEN}`,
-    Accept: "application/vnd.github+json",
-    "X-GitHub-Api-Version": "2022-11-28",
-    ...extra,
-  };
-}
-
-async function createGitHubRelease({ tag, name, body }) {
-  const res = await axios.post(
-    `${GITHUB_API}/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases`,
-    { tag_name: tag, target_commitish: "main", name, body, draft: false, prerelease: false },
-    { headers: githubHeaders({ "Content-Type": "application/json" }) }
-  );
-  return res.data;
-}
-
-async function uploadReleaseAsset({ uploadUrl, fileName, fileBuffer }) {
-  const cleanUrl = uploadUrl.replace(/\{.*\}$/, "");
-  const res = await axios.post(
-    `${cleanUrl}?name=${encodeURIComponent(fileName)}`,
-    fileBuffer,
-    {
-      headers: githubHeaders({
-        "Content-Type": "application/octet-stream",
-        "Content-Length": fileBuffer.length,
-      }),
-      maxBodyLength: Infinity,
-      maxContentLength: Infinity,
-    }
-  );
-  return res.data;
-}
-
-// ── Firebase OTA write helpers ────────────────────────────────
-async function writeOtaLatest({ version, firmwareUrl, board, releaseNotes, uploadedAt }) {
-  await db.ref("ota/latest").set({
-    version,
-    firmware_url:  firmwareUrl,
-    board,
-    release_notes: releaseNotes,
-    uploaded_at:   uploadedAt,
-  });
-}
-
-async function pushOtaHistory({ fileName, fileSize, version, notes, board, uploadedAt, uploadedBy, firmwareUrl, status }) {
-  const newRef = db.ref("ota/history").push();
-  await newRef.set({ fileName, fileSize, version, notes, board, uploadedAt, uploadedBy, firmwareUrl, status });
-  return newRef.key;
-}
-
-// ── Routes ────────────────────────────────────────────────────
-
-// Health check
-app.get("/health", (_req, res) => {
-  res.json({ status: "ok", service: "IoTMesh Backend", timestamp: Date.now() });
-});
-
-// Keep-alive root (Render ping compatibility)
-app.get("/", (_req, res) => res.send("IoTMesh OK\n"));
-
-// GET /api/firmware/latest — proxy Firebase ota/latest
-app.get("/api/firmware/latest", async (_req, res) => {
-  try {
-    const snap = await db.ref("ota/latest").once("value");
-    if (!snap.exists()) return res.status(404).json({ error: "No firmware deployed yet" });
-    res.json({ success: true, data: snap.val() });
-  } catch (err) {
-    console.error("[OTA] GET /api/firmware/latest error:", err.message);
-    res.status(500).json({ error: "Failed to read Firebase", detail: err.message });
-  }
-});
-
-// POST /api/firmware/upload — validate → GitHub Release → Firebase
-app.post("/api/firmware/upload", upload.single("file"), async (req, res) => {
-  const startTime = Date.now();
-  console.log("\n[OTA Upload] ── New request ───────────────────────────");
-
-  // 1. Validate required fields
-  const { version, board, notes = "", uploadedBy = "Unknown" } = req.body;
-
-  if (!req.file) return res.status(400).json({ error: "No file uploaded" });
-  if (!version || !/^\d+\.\d+\.\d+$/.test(version.trim())) {
-    return res.status(400).json({ error: "Invalid version format. Use semantic versioning (e.g. 2.1.0)" });
-  }
-  if (!board || !["ESP32", "ESP8266"].includes(board.trim())) {
-    return res.status(400).json({ error: "Invalid board. Must be ESP32 or ESP8266" });
-  }
-  if (!GITHUB_TOKEN || !GITHUB_OWNER || !GITHUB_REPO) {
-    console.error("[OTA Upload] Missing GitHub env vars");
-    return res.status(500).json({ error: "Server GitHub configuration missing" });
-  }
-
-  const cleanVersion  = version.trim();
-  const cleanBoard    = board.trim();
-  const cleanNotes    = notes.trim();
-  const fileName      = req.file.originalname;
-  const fileSize      = req.file.size;
-  const fileBuffer    = req.file.buffer;
-  const uploadedAt    = Date.now();
-  const releaseTag    = `v${cleanVersion}-${cleanBoard.toLowerCase()}`;
-  const releaseName   = `IoTMesh Firmware v${cleanVersion} (${cleanBoard})`;
-
-  console.log(`[OTA Upload] File: ${fileName} (${(fileSize / 1024).toFixed(1)} KB) | v${cleanVersion} | ${cleanBoard}`);
-
-  // 2. Create GitHub Release
-  let release;
-  try {
-    console.log(`[OTA Upload] Creating GitHub Release: ${releaseTag}`);
-    release = await createGitHubRelease({
-      tag:  releaseTag,
-      name: releaseName,
-      body: cleanNotes || `IoTMesh firmware ${cleanVersion} for ${cleanBoard}`,
-    });
-    console.log(`[OTA Upload] Release created: ${release.html_url}`);
-  } catch (err) {
-    if (err.response?.status === 422) {
-      // Tag already exists — fetch the existing release
-      try {
-        const existing = await axios.get(
-          `${GITHUB_API}/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/tags/${releaseTag}`,
-          { headers: githubHeaders() }
-        );
-        release = existing.data;
-      } catch (fetchErr) {
-        return res.status(500).json({ error: "GitHub release conflict", detail: err.message });
-      }
-    } else {
-      console.error("[OTA Upload] Release creation failed:", err.response?.data || err.message);
-      return res.status(500).json({ error: "Failed to create GitHub Release", detail: err.response?.data?.message || err.message });
-    }
-  }
-
-  // 3. Upload .bin as release asset
-  let asset;
-  try {
-    console.log(`[OTA Upload] Uploading ${fileName} to release...`);
-    asset = await uploadReleaseAsset({ uploadUrl: release.upload_url, fileName, fileBuffer });
-    console.log(`[OTA Upload] Asset URL: ${asset.browser_download_url}`);
-  } catch (err) {
-    console.error("[OTA Upload] Asset upload failed:", err.response?.data || err.message);
-    return res.status(500).json({ error: "Failed to upload asset to GitHub", detail: err.response?.data?.message || err.message });
-  }
-
-  const firmwareUrl = asset.browser_download_url;
-
-  // 4. Write ota/latest to Firebase
-  try {
-    await writeOtaLatest({ version: cleanVersion, firmwareUrl, board: cleanBoard, releaseNotes: cleanNotes, uploadedAt });
-    console.log("[OTA Upload] ota/latest written to Firebase");
-  } catch (err) {
-    console.error("[OTA Upload] Firebase ota/latest write failed:", err.message);
-    return res.status(207).json({ warning: "Uploaded to GitHub but Firebase update failed", firmwareUrl, version: cleanVersion, detail: err.message });
-  }
-
-  // 5. Push history record (non-fatal)
-  let historyId;
-  try {
-    historyId = await pushOtaHistory({ fileName, fileSize, version: cleanVersion, notes: cleanNotes, board: cleanBoard, uploadedAt, uploadedBy, firmwareUrl, status: "deployed" });
-  } catch (err) {
-    console.warn("[OTA Upload] History push failed (non-fatal):", err.message);
-  }
-
-  console.log(`[OTA Upload] ✅ Done in ${Date.now() - startTime}ms\n`);
-  return res.status(200).json({
-    success: true, version: cleanVersion, board: cleanBoard, firmwareUrl,
-    releaseUrl: release.html_url, releaseTag, fileName, fileSize,
-    notes: cleanNotes, uploadedAt, historyId: historyId || null,
-  });
-});
-
-// Global multer error handler
-app.use((err, _req, res, _next) => {
-  console.error("[Server Error]", err.message);
-  if (err.code === "LIMIT_FILE_SIZE") return res.status(413).json({ error: "File too large. Max 16 MB." });
-  res.status(400).json({ error: err.message || "Unexpected error" });
-});
-
 // ── Keep-alive HTTP (Render requires a port) ──────────────────
-http.createServer(app).listen(process.env.PORT || 3000, () => {
-  console.log(`🌐 HTTP server listening on port ${process.env.PORT || 3000}`);
-});
-
+http.createServer((_, res) => { res.writeHead(200); res.end("IoTMesh OK\n"); })
+  .listen(process.env.PORT || 3000);
 
 // ── Startup ───────────────────────────────────────────────────
 (async () => {
