@@ -65,9 +65,9 @@ async function sendTelegram(chatId, message) {
     await axios.post(`https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage`, {
       chat_id: chatId, text: message, parse_mode: "HTML",
     });
-    console.log(`📤 Sent to ${chatId}`);
+    console.log(`[Telegram] Sent to ${chatId}`);
   } catch (e) {
-    console.error(`❌ Telegram ${chatId}: ${e.message}`);
+    console.error(`[Telegram Error] ${chatId}: ${e.message}`);
   }
 }
 // ── Get all subscribers ───────────────────────────────────────
@@ -101,7 +101,7 @@ function getSeverity(type) {
 }
 async function saveAlertLog(type, message, severity, sensorValue = null) {
   try {
-    await db.ref("/home/room1/alerts/logs").push({
+    await db.ref("/home/alerts/logs").push({
       alert_type: type,                   // raw key: GAS, DOOR, POWER, BATT, IGNITION
       message: stripHtml(message),
       severity,
@@ -110,9 +110,9 @@ async function saveAlertLog(type, message, severity, sensorValue = null) {
       acknowledged: false,
       timestamp: Date.now(),
     });
-    console.log(`📋 Log saved: [${severity}] ${type}`);
+    console.log(`[AlertLog] Log saved: [${severity}] ${type}`);
   } catch (e) {
-    console.error("❌ saveAlertLog failed:", e.message);
+    console.error("[AlertLog Error] saveAlertLog failed:", e.message);
   }
 }
 // ── Alert broadcast ───────────────────────────────────────────
@@ -142,7 +142,7 @@ async function alertAll(type, data, timestamp) {
   const value = typeof data === "object" ? data.value : data;
   await saveAlertLog(type, msg, getSeverity(type), typeof value === "number" ? value : null);
   const subs = await getSubscribers();
-  console.log(`📢 ${type}: alerting ${subs.length} subscribers`);
+  console.log(`[Alert] ${type}: alerting ${subs.length} subscribers`);
   for (const id of subs) {
     await sendTelegram(id, msg);
     await new Promise(r => setTimeout(r, 300));
@@ -168,7 +168,7 @@ async function broadcastWeather(trend, prediction) {
     `Time: <code>${new Date().toLocaleTimeString("en-IN", { hour12: false, timeZone: "Asia/Kolkata" })}</code>`;
   await saveAlertLog("WEATHER", msg, "info", null);
   const subs = await getSubscribers();
-  console.log(`🌤️ Weather broadcast to ${subs.length} subscribers: ${prediction}`);
+  console.log(`[Weather] Weather broadcast to ${subs.length} subscribers: ${prediction}`);
   for (const id of subs) {
     await sendTelegram(id, msg);
     await new Promise(r => setTimeout(r, 300));
@@ -177,15 +177,15 @@ async function broadcastWeather(trend, prediction) {
 async function runWeatherPrediction() {
   try {
     // Read latest pressure from Firebase live sensor path
-    const snap = await db.ref("/home/room1/sensor/pressure").get();
+    const snap = await db.ref("/home/sensor/pressure").get();
     if (!snap.exists()) {
-      console.log("⚠️ Weather: no pressure data yet");
+      console.log("[Weather] No pressure data yet");
       return;
     }
     const pressure = parseFloat(snap.val());
     // Validate — BMP180 range is roughly 300–1100 hPa
     if (isNaN(pressure) || pressure < 800 || pressure > 1100) {
-      console.log(`⚠️ Weather: invalid pressure ${pressure}`);
+      console.log(`[Weather] Invalid pressure ${pressure}`);
       return;
     }
     // Push into circular buffer
@@ -193,26 +193,26 @@ async function runWeatherPrediction() {
     if (pressureBuf.length > WEATHER_BUF_SIZE) {
       pressureBuf.shift();   // remove oldest to keep size = 6
     }
-    console.log(`🌡️ Pressure sample ${pressureBuf.length}/${WEATHER_BUF_SIZE} = ${pressure.toFixed(1)} hPa`);
+    console.log(`[Weather] Pressure sample ${pressureBuf.length}/${WEATHER_BUF_SIZE} = ${pressure.toFixed(1)} hPa`);
     // Need full buffer before predicting
     if (pressureBuf.length < WEATHER_BUF_SIZE) {
-      console.log(`⏳ Weather: filling buffer (${pressureBuf.length}/${WEATHER_BUF_SIZE})`);
+      console.log(`[Weather] Filling buffer (${pressureBuf.length}/${WEATHER_BUF_SIZE})`);
       return;
     }
     const oldest = pressureBuf[0].value;
     const latest = pressureBuf[pressureBuf.length - 1].value;
     const trend = latest - oldest;
     const prediction = getPrediction(trend);
-    console.log(`📊 Trend: ${trend >= 0 ? "+" : ""}${trend.toFixed(1)} hPa → ${prediction}`);
+    console.log(`[Weather] Trend: ${trend >= 0 ? "+" : ""}${trend.toFixed(1)} hPa -> ${prediction}`);
     // Only broadcast if prediction changed
     if (prediction === lastPrediction) {
-      console.log("🔁 Same prediction, skipping broadcast");
+      console.log("[Weather] Same prediction, skipping broadcast");
       return;
     }
     lastPrediction = prediction;
     await broadcastWeather(trend, prediction);
     // Also write to Firebase so the frontend can display current weather
-    await db.ref("/home/room1/weather").set({
+    await db.ref("/home/weather").set({
       trend: parseFloat(trend.toFixed(2)),
       prediction,
       latest_hpa: parseFloat(latest.toFixed(1)),
@@ -221,14 +221,14 @@ async function runWeatherPrediction() {
       updated_at: new Date().toISOString(),
       timestamp: admin.database.ServerValue.TIMESTAMP,
     });
-    console.log("💾 Weather written to Firebase");
+    console.log("[Weather] Weather written to Firebase");
   } catch (e) {
-    console.error("❌ Weather prediction error:", e.message);
+    console.error("[Weather Error] Weather prediction error:", e.message);
   }
 }
 // ================================================================
 //  Automation Engine
-//  Reads rules from /home/room1/automations, evaluates conditions
+//  Reads rules from /home/automations, evaluates conditions
 //  against live sensor data, and writes to /home/room1/controls.
 //  Runs server-side so automations work 24/7 without a browser.
 // ================================================================
@@ -240,10 +240,10 @@ let latestSensorSnapshot = null;     // latest sensor data for evaluation
 const CONTROL_PATH = "/home/room1/controls";
 // ── Watch automation rules from Firebase ─────────────────────
 function watchAutomationRules() {
-  db.ref("/home/room1/automations").on("value", (snap) => {
+  db.ref("/home/automations").on("value", (snap) => {
     if (!snap.exists()) {
       automationRules = [];
-      console.log("🤖 Automations: no rules found");
+      console.log("[Automations] No rules found");
       return;
     }
     const data = snap.val();
@@ -257,13 +257,13 @@ function watchAutomationRules() {
         : [],
     }));
     automationRules = rules;
-    console.log(`🤖 Automations: loaded ${rules.length} rule(s)`);
+    console.log(`[Automations] Loaded ${rules.length} rule(s)`);
     // Re-evaluate immediately with latest sensor data
     if (latestSensorSnapshot) {
       evaluateAutomations(latestSensorSnapshot);
     }
   });
-  console.log("👂 Watching /home/room1/automations");
+  console.log("[Automations] Watching /home/automations");
 }
 // ── Evaluate a single condition against sensor data ──────────
 function evalCondition(condition, sensor) {
@@ -307,7 +307,7 @@ async function evaluateAutomations(sensor) {
         const actionDesc = Object.entries(updates)
           .map(([dev, val]) => `${dev} → ${val ? "ON" : "OFF"}`)
           .join(", ");
-        console.log(`🤖 Automation fired: "${rule.name || rule.id}" → ${actionDesc}`);
+        console.log(`[Automations] Automation fired: "${rule.name || rule.id}" -> ${actionDesc}`);
         // Send Telegram notification for automation trigger
         const time = new Date().toLocaleTimeString("en-IN", { hour12: false, timeZone: "Asia/Kolkata" });
         const msg =
@@ -328,13 +328,13 @@ async function evaluateAutomations(sensor) {
         }
       }
     } catch (e) {
-      console.error(`❌ Automation error for rule "${rule.name || rule.id}":`, e.message);
+      console.error(`[Automations Error] Automation error for rule "${rule.name || rule.id}":`, e.message);
     }
   }
 }
 // ── Watch Firebase flags ──────────────────────────────────────
 function watchAlerts() {
-  const ref = db.ref("/home/room1/alerts/flags");
+  const ref = db.ref("/home/alerts/flags");
   const handle = async (snap) => {
     const type = snap.key?.toUpperCase();
     const data = snap.val();
@@ -348,14 +348,14 @@ function watchAlerts() {
     }
     if (data.active === false && sentState[type]) {
       sentState[type] = false;
-      console.log(`✅ Cleared: ${type}`);
+      console.log(`[Alert] Cleared: ${type}`);
     }
   };
   ref.on("child_added", handle);
   ref.on("child_changed", handle);
-  console.log("👂 Watching /home/room1/alerts/flags");
+  console.log("[Alerts] Watching /home/alerts/flags");
 }
-// ── Watch battery, power, gas & humidity from /home/room1/sensor ─
+// ── Watch battery, power, gas & humidity from /home/sensor ──
 // Single listener on the sensor path the ESP updates.
 // Tracks previous values — alerts only fire on actual change.
 let lastBatteryPercent = null;   // dedup battery alerts
@@ -363,7 +363,7 @@ let batteryAlertActive = false;  // tracks if low-batt flag is set
 let gasAlertActive = false;  // tracks if high-gas flag is set
 let humidityAlertActive = false; // tracks if humidity-out-of-range flag is set
 function watchBatteryAndPower() {
-  db.ref("/home/room1/sensor").on("value", async (snap) => {
+  db.ref("/home/sensor").on("value", async (snap) => {
     try {
       if (!snap.exists()) return;
       const sensor = snap.val();
@@ -379,37 +379,37 @@ function watchBatteryAndPower() {
         lastBatteryPercent = percent;
         if (percent <= LOW_BATT_THRESHOLD && !batteryAlertActive) {
           batteryAlertActive = true;
-          await db.ref("/home/room1/alerts/flags/BATT").set({
+          await db.ref("/home/alerts/flags/BATT").set({
             active: true,
             value: percent,
             voltage,
             timestamp: Date.now()
           });
-          console.log(`🔋 Low battery alert: ${percent}% | ${voltage}V`);
+          console.log(`[Sensor] Low battery alert: ${percent}% | ${voltage}V`);
         } else if (percent > LOW_BATT_THRESHOLD && batteryAlertActive) {
           batteryAlertActive = false;
-          await db.ref("/home/room1/alerts/flags/BATT").set({
+          await db.ref("/home/alerts/flags/BATT").set({
             active: false,
             value: percent,
             timestamp: Date.now()
           });
-          console.log(`🔋 Battery recovered: ${percent}%`);
+          console.log(`[Sensor] Battery recovered: ${percent}%`);
         }
       }
       // ── Power ──
       const power = parseInt(sensor.power);
       if (!isNaN(power)) {
         if (lastPowerState !== null && lastPowerState !== power) {
-          await db.ref("/home/room1/alerts/flags/POWER").set({
+          await db.ref("/home/alerts/flags/POWER").set({
             active: true,
             value: power,
             timestamp: Date.now()
           });
-          console.log(`⚡ Power switched: ${power === 1 ? "Grid 🔌" : "Inverter 🔋"}`);
+          console.log(`[Sensor] Power switched: ${power === 1 ? "Grid" : "Inverter"}`);
           // Reset flag after 5s so sentState clears and next switch fires too
           setTimeout(async () => {
             try {
-              await db.ref("/home/room1/alerts/flags/POWER").set({
+              await db.ref("/home/alerts/flags/POWER").set({
                 active: false,
                 value: power,
                 timestamp: Date.now()
@@ -424,20 +424,20 @@ function watchBatteryAndPower() {
       if (!isNaN(gas)) {
         if (gas > HIGH_GAS_THRESHOLD && !gasAlertActive) {
           gasAlertActive = true;
-          await db.ref("/home/room1/alerts/flags/GAS").set({
+          await db.ref("/home/alerts/flags/GAS").set({
             active: true,
             value: Math.round(gas),
             timestamp: Date.now()
           });
-          console.log(`🚨 High gas alert: ${gas.toFixed(1)} PPM`);
+          console.log(`[Sensor] High gas alert: ${gas.toFixed(1)} PPM`);
         } else if (gas <= HIGH_GAS_THRESHOLD && gasAlertActive) {
           gasAlertActive = false;
-          await db.ref("/home/room1/alerts/flags/GAS").set({
+          await db.ref("/home/alerts/flags/GAS").set({
             active: false,
             value: Math.round(gas),
             timestamp: Date.now()
           });
-          console.log(`✅ Gas cleared: ${gas.toFixed(1)} PPM`);
+          console.log(`[Sensor] Gas cleared: ${gas.toFixed(1)} PPM`);
         }
       }
       // ── Humidity ──
@@ -446,27 +446,27 @@ function watchBatteryAndPower() {
         const outOfRange = humidity < LOW_HUM_THRESHOLD || humidity > HIGH_HUM_THRESHOLD;
         if (outOfRange && !humidityAlertActive) {
           humidityAlertActive = true;
-          await db.ref("/home/room1/alerts/flags/HUMIDITY").set({
+          await db.ref("/home/alerts/flags/HUMIDITY").set({
             active: true,
             value: Math.round(humidity),
             timestamp: Date.now()
           });
-          console.log(`💧 Humidity out of range: ${humidity.toFixed(1)}%`);
+          console.log(`[Sensor] Humidity out of range: ${humidity.toFixed(1)}%`);
         } else if (!outOfRange && humidityAlertActive) {
           humidityAlertActive = false;
-          await db.ref("/home/room1/alerts/flags/HUMIDITY").set({
+          await db.ref("/home/alerts/flags/HUMIDITY").set({
             active: false,
             value: Math.round(humidity),
             timestamp: Date.now()
           });
-          console.log(`✅ Humidity recovered: ${humidity.toFixed(1)}%`);
+          console.log(`[Sensor] Humidity recovered: ${humidity.toFixed(1)}%`);
         }
       }
     } catch (e) {
-      console.error("❌ Sensor listener error:", e.message);
+      console.error("[Sensor Error] Sensor listener error:", e.message);
     }
   });
-  console.log("👂 Watching /home/room1/sensor (battery + power + gas + humidity + automations)");
+  console.log("[Sensor] Watching /home/sensor (battery + power + gas + humidity + automations)");
 }
 // ── Watch Special Ignition Trigger ────────────────────────────
 let lastIgnitionState = 0;
@@ -478,14 +478,14 @@ async function checkSpecialIgnition() {
     const value = Number(snap.val());
     // Trigger ONLY when 0 → 1
     if (value === 1 && lastIgnitionState !== 1) {
-      console.log("🔥 Special Ignition Triggered!");
+      console.log("[Ignition] Special Ignition Triggered!");
       const msg =
         `<b>🔥 IoTMesh — Emergency Ignition</b>\n` +
         `Special ignition triggered manually\n` +
         `Time: <code>${new Date().toLocaleTimeString("en-IN", { hour12: false, timeZone: "Asia/Kolkata" })}</code>`;
       await saveAlertLog("IGNITION", msg, "critical", null);
       const subs = await getSubscribers();
-      console.log(`📢 IGNITION: alerting ${subs.length} subscribers`);
+      console.log(`[Ignition] Alerting ${subs.length} subscribers`);
       for (const id of subs) {
         await sendTelegram(id, msg);
         await new Promise(r => setTimeout(r, 300));
@@ -495,7 +495,7 @@ async function checkSpecialIgnition() {
     }
     lastIgnitionState = value;
   } catch (e) {
-    console.error("❌ Ignition check error:", e.message);
+    console.error("[Ignition Error] Ignition check error:", e.message);
   }
 }
 // ================================================================
@@ -529,7 +529,7 @@ const VOICE_COMMANDS = [
     label: "Lobby Light ON",
     handler: async (chatId) => {
       await db.ref("/home/room1/lights/lobby").set(1);
-      console.log(`[VOICE] 💡 Lobby light → ON  (src: ${chatId})`);
+      console.log(`[VOICE] Lobby light -> ON (src: ${chatId})`);
       await sendTelegram(
         chatId,
         `<b>💡 IoTMesh — Voice Control</b>\n` +
@@ -543,7 +543,7 @@ const VOICE_COMMANDS = [
     label: "Lobby Light OFF",
     handler: async (chatId) => {
       await db.ref("/home/room1/lights/lobby").set(0);
-      console.log(`[VOICE] 💡 Lobby light → OFF (src: ${chatId})`);
+      console.log(`[VOICE] Lobby light -> OFF (src: ${chatId})`);
       await sendTelegram(
         chatId,
         `<b>💡 IoTMesh — Voice Control</b>\n` +
@@ -560,14 +560,14 @@ async function processVoiceCommand(chatId, senderName, text) {
   const entry = VOICE_COMMANDS.find((c) => c.match.test(normalized));
   if (!entry) {
     // Not a recognised voice command — log and move on, no reply
-    console.log(`[VOICE] ❓ No match from ${senderName} (${chatId}): "${normalized}"`);
+    console.log(`[VOICE] No match from ${senderName} (${chatId}): "${normalized}"`);
     return;
   }
-  console.log(`[VOICE] ✅ Matched: "${entry.label}" — from ${senderName} (${chatId})`);
+  console.log(`[VOICE] Matched: "${entry.label}" - from ${senderName} (${chatId})`);
   try {
     await entry.handler(chatId);
   } catch (e) {
-    console.error(`[VOICE] ❌ Handler error for "${entry.label}": ${e.message}`);
+    console.error(`[VOICE Error] Handler error for "${entry.label}": ${e.message}`);
     await sendTelegram(chatId, `❌ Failed to execute: <b>${entry.label}</b>. Please try again.`);
   }
 }
@@ -649,7 +649,7 @@ function watchSecurityOtp() {
       // Generate 6-digit code
       const code = String(Math.floor(100000 + Math.random() * 900000));
       const expiresAt = Date.now() + 5 * 60 * 1000; // 5 minutes
-      console.log(`🔐 Security OTP requested for: ${data.targetKey || "unknown"}`);
+      console.log(`[Security] OTP requested for: ${data.targetKey || "unknown"}`);
       // Write code back to Firebase (frontend will read this to verify)
       await db.ref("/security/otp").set({
         code,
@@ -674,15 +674,15 @@ function watchSecurityOtp() {
           `⚠️ Do not share this code\n` +
           `Time: <code>${time}</code>`;
         await sendTelegram(adminChatId, msg);
-        console.log(`🔐 OTP sent to admin: ${adminChatId}`);
+        console.log(`[Security] OTP sent to admin: ${adminChatId}`);
       } else {
-        console.error("❌ OTP: No admin chat ID found");
+        console.error("[Security Error] OTP: No admin chat ID found");
       }
     } catch (e) {
-      console.error("❌ Security OTP error:", e.message);
+      console.error("[Security Error] Security OTP error:", e.message);
     }
   });
-  console.log("👂 Watching /security/otp");
+  console.log("[Security] Watching /security/otp");
 }
 // ================================================================
 //  OTA Firmware Upload API  (Express + Multer)
@@ -918,7 +918,7 @@ app.post("/api/firmware/upload", upload.single("file"), async (req, res) => {
   } catch (err) {
     console.warn("[OTA Upload] History push failed (non-fatal):", err.message);
   }
-  console.log(`[OTA Upload] ✅ Done in ${Date.now() - startTime}ms\n`);
+  console.log(`[OTA Upload] Done in ${Date.now() - startTime}ms\n`);
   return res.status(200).json({
     success: true, version: cleanVersion, board: cleanBoard, firmwareUrl,
     releaseUrl: release.html_url, releaseTag, fileName, fileSize,
@@ -933,11 +933,11 @@ app.use((err, _req, res, _next) => {
 });
 // ── Keep-alive HTTP (Render requires a port) ──────────────────
 app.listen(process.env.PORT || 3000, () => {
-  console.log(`🌐 HTTP server listening on port ${process.env.PORT || 3000}`);
+  console.log(`HTTP server listening on port ${process.env.PORT || 3000}`);
 });
 // ── Startup ───────────────────────────────────────────────────
 (async () => {
-  console.log("🚀 IoTMesh backend starting...");
+  console.log("[System] IoTMesh backend starting...");
   const adminSnap = await db.ref("/telegram/admin/chatId").get();
   if (adminSnap.exists()) {
     await sendTelegram(adminSnap.val(),
@@ -955,16 +955,16 @@ app.listen(process.env.PORT || 3000, () => {
   setInterval(async () => {
     try {
       await axios.get(`https://iotmesh-telegram-alerts-service.onrender.com`);
-      console.log("🔁 Self ping OK");
+      console.log("[System] Self ping OK");
     } catch (e) {
-      console.log("❌ Self ping failed");
+      console.log("[System] Self ping failed");
     }
   }, 5 * 60 * 1000); // 5 min
   // Start weather prediction loop — runs every 10 minutes
-  console.log("🌤️ Weather prediction started (every 10 min)");
+  console.log("[Weather] Weather prediction started (every 10 min)");
   runWeatherPrediction();  // run once immediately on start
   setInterval(runWeatherPrediction, WEATHER_INTERVAL_MS);
   // Start bot message listener (long polling)
-  console.log("🤖 Bot command listener started");
+  console.log("[Bot] Bot command listener started");
   pollBotUpdates();
 })();
