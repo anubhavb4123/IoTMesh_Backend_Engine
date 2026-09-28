@@ -43,6 +43,8 @@ const ALERT_CFG = {
   IGNITION: { emoji: "🔥", title: "Ignition Fired", msgFn: () => `Admin triggered ignition sequence` },
   HUMIDITY: { emoji: "💧", title: "Humidity Alert", msgFn: (v) => `Humidity out of range: ${v}% (normal: 30–70%)` },
   WEATHER: { emoji: "🌦️", title: "Weather Update", msgFn: () => null },  // custom handler below
+  TIMER: { emoji: "⏱️", title: "Timer Completed", msgFn: (v) => v || "Timer action executed" },
+  SCHEDULE: { emoji: "⏰", title: "Schedule Executed", msgFn: (v) => v || "Scheduled routine triggered" },
 };
 // ── Thresholds for monitoring ──────────────────────────────────
 const LOW_BATT_THRESHOLD = 20;   // %
@@ -232,12 +234,86 @@ async function runWeatherPrediction() {
 //  against live sensor data, and writes to /home/room1/controls.
 //  Runs server-side so automations work 24/7 without a browser.
 // ================================================================
+// ── Device key → Firebase control path mapping ───────────────
+function getFirebaseControlTarget(key) {
+  // Room 1: light, fan, switch, fanspeed
+  if (key === "room1Light") return { path: "/home/room1/controls", property: "light" };
+  if (key === "room1Fan") return { path: "/home/room1/controls", property: "fan" };
+  if (key === "room1Switch") return { path: "/home/room1/controls", property: "switch" };
+  if (key === "room1FanSpeed") return { path: "/home/room1/controls", property: "fanspeed" };
+
+  // Room 2: light, fan, switch, fanspeed
+  if (key === "room2Light") return { path: "/home/room2/controls", property: "light" };
+  if (key === "room2Fan") return { path: "/home/room2/controls", property: "fan" };
+  if (key === "room2Switch") return { path: "/home/room2/controls", property: "switch" };
+  if (key === "room2FanSpeed") return { path: "/home/room2/controls", property: "fanspeed" };
+
+  // Room 3: light, fan, switch, fanspeed
+  if (key === "room3Light") return { path: "/home/room3/controls", property: "light" };
+  if (key === "room3Fan") return { path: "/home/room3/controls", property: "fan" };
+  if (key === "room3Switch") return { path: "/home/room3/controls", property: "switch" };
+  if (key === "room3FanSpeed") return { path: "/home/room3/controls", property: "fanspeed" };
+
+  // Common Area: light, fan, fanspeed, refrigerator, tv
+  if (key === "lobbyLight") return { path: "/home/commonarea/controls", property: "light" };
+  if (key === "lobbyFan") return { path: "/home/commonarea/controls", property: "fan" };
+  if (key === "lobbyFanSpeed") return { path: "/home/commonarea/controls", property: "fanspeed" };
+  if (key === "refrigerator") return { path: "/home/commonarea/controls", property: "refrigerator" };
+  if (key === "lobbyTV") return { path: "/home/commonarea/controls", property: "tv" };
+
+  // Relay: relay1, relay2, relay3, relay4
+  if (key === "relay1") return { path: "/home/relay/controls", property: "relay1" };
+  if (key === "relay2") return { path: "/home/relay/controls", property: "relay2" };
+  if (key === "relay3") return { path: "/home/relay/controls", property: "relay3" };
+  if (key === "relay4") return { path: "/home/relay/controls", property: "relay4" };
+
+  // Security / System modes
+  if (key === "lock" || key === "motion" || key === "nightMode") {
+    return { path: "/security/controls", property: key };
+  }
+
+  return { path: "/home/room1/controls", property: key };
+}
+
+const DEVICE_LABELS = {
+  room1Light: "Room 1 Ceiling Light",
+  room1Fan: "Room 1 Fan",
+  room1Switch: "Room 1 Switch",
+  room2Light: "Room 2 Ceiling Light",
+  room2Fan: "Room 2 Fan",
+  room2Switch: "Room 2 Switch",
+  room3Light: "Room 3 Ceiling Light",
+  room3Fan: "Room 3 Fan",
+  room3Switch: "Room 3 Switch",
+  lobbyLight: "Lobby Light",
+  lobbyFan: "Lobby Fan",
+  lobbyTV: "Living Room TV",
+  refrigerator: "Refrigerator",
+  relay1: "Relay 1",
+  relay2: "Relay 2",
+  relay3: "Relay 3",
+  relay4: "Relay 4",
+  lock: "Door Lock",
+  motion: "Motion Sensor Alarm",
+  nightMode: "Night Mode",
+};
+
+async function setDeviceState(deviceKey, stateValue) {
+  const { path: targetPath, property } = getFirebaseControlTarget(deviceKey);
+  await db.ref(targetPath).update({ [property]: stateValue });
+  console.log(`[DeviceControl] Set ${deviceKey} (${targetPath}.${property}) -> ${stateValue}`);
+}
+
+// ================================================================
+//  Automation Engine
+//  Reads rules from /home/automations, evaluates conditions
+//  against live sensor data, and writes to Firebase control paths.
+//  Runs server-side so automations work 24/7 without a browser.
+// ================================================================
 let automationRules = [];            // in-memory cache of rules
 let lastAutomationActions = {};      // dedup: ruleId -> JSON of last-executed actions
 let latestSensorSnapshot = null;     // latest sensor data for evaluation
-// ── Device key → Firebase control path mapping ───────────────
-// All control keys live flat under /home/room1/controls
-const CONTROL_PATH = "/home/room1/controls";
+
 // ── Watch automation rules from Firebase ─────────────────────
 function watchAutomationRules() {
   db.ref("/home/automations").on("value", (snap) => {
@@ -265,6 +341,7 @@ function watchAutomationRules() {
   });
   console.log("[Automations] Watching /home/automations");
 }
+
 // ── Evaluate a single condition against sensor data ──────────
 function evalCondition(condition, sensor) {
   const raw = sensor[condition.sensor];
@@ -284,6 +361,7 @@ function evalCondition(condition, sensor) {
     default: return false;
   }
 }
+
 // ── Evaluate all enabled rules and execute actions ───────────
 async function evaluateAutomations(sensor) {
   for (const rule of automationRules) {
@@ -293,21 +371,20 @@ async function evaluateAutomations(sensor) {
       if (!rule.actions || rule.actions.length === 0) continue;
       const allMet = rule.conditions.every((c) => evalCondition(c, sensor));
       if (allMet) {
-        // Build the control updates
-        const updates = {};
-        for (const a of rule.actions) {
-          updates[a.device] = (a.action === "on");
-        }
-        // Dedup — skip if we already executed the exact same actions for this rule
-        const actionKey = JSON.stringify(updates);
+        const actionKey = JSON.stringify(rule.actions);
         if (lastAutomationActions[rule.id] === actionKey) continue;
-        // Execute
-        await db.ref(CONTROL_PATH).update(updates);
+
+        const descList = [];
+        for (const a of rule.actions) {
+          const val = (a.action === "on");
+          await setDeviceState(a.device, val);
+          const devLabel = DEVICE_LABELS[a.device] || a.device;
+          descList.push(`${devLabel} → ${val ? "ON" : "OFF"}`);
+        }
         lastAutomationActions[rule.id] = actionKey;
-        const actionDesc = Object.entries(updates)
-          .map(([dev, val]) => `${dev} → ${val ? "ON" : "OFF"}`)
-          .join(", ");
+        const actionDesc = descList.join(", ");
         console.log(`[Automations] Automation fired: "${rule.name || rule.id}" -> ${actionDesc}`);
+        
         // Send Telegram notification for automation trigger
         const time = new Date().toLocaleTimeString("en-IN", { hour12: false, timeZone: "Asia/Kolkata" });
         const msg =
@@ -329,6 +406,156 @@ async function evaluateAutomations(sensor) {
       }
     } catch (e) {
       console.error(`[Automations Error] Automation error for rule "${rule.name || rule.id}":`, e.message);
+    }
+  }
+}
+
+// ================================================================
+//  Timer & Scheduling Engine (Render 24/7 Execution)
+//  Reads timers & schedules from /home/schedules.
+//  Evaluates countdowns & recurring/one-time clock schedules.
+//  Executes state changes and sends Telegram notifications.
+// ================================================================
+let activeSchedules = {};          // in-memory map: id -> scheduleItem
+let scheduleLastFired = {};        // dedup map: scheduleId -> string fireKey
+
+function watchTimersAndSchedules() {
+  db.ref("/home/schedules").on("value", (snap) => {
+    if (!snap.exists()) {
+      activeSchedules = {};
+      console.log("[Scheduler] No schedules or timers configured in Firebase");
+      return;
+    }
+    const val = snap.val() || {};
+    activeSchedules = val;
+    const total = Object.keys(val).length;
+    const timersCount = Object.values(val).filter((s) => s.type === "timer" && s.status === "active").length;
+    const schedCount = Object.values(val).filter((s) => s.type === "schedule" && s.enabled !== false).length;
+    console.log(`[Scheduler] Loaded ${total} schedule entries (${timersCount} active timers, ${schedCount} active routines)`);
+  });
+  console.log("[Scheduler] Watching /home/schedules");
+}
+
+async function checkTimersAndSchedules() {
+  const now = Date.now();
+  // Get current IST date & time components
+  const istDate = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
+  const currentHour = String(istDate.getHours()).padStart(2, "0");
+  const currentMinute = String(istDate.getMinutes()).padStart(2, "0");
+  const currentHHMM = `${currentHour}:${currentMinute}`;
+  const currentDayOfWeek = istDate.getDay(); // 0 = Sun, 1 = Mon ... 6 = Sat
+  const currentDateStr = `${istDate.getFullYear()}-${String(istDate.getMonth() + 1).padStart(2, "0")}-${String(istDate.getDate()).padStart(2, "0")}`;
+
+  for (const [id, item] of Object.entries(activeSchedules)) {
+    if (!item || !item.device) continue;
+
+    // ── 1. COUNTDOWN TIMER EVALUATION ────────────────────────────
+    if (item.type === "timer" && item.status === "active" && item.enabled !== false) {
+      if (item.targetTimestamp && now >= item.targetTimestamp) {
+        try {
+          const deviceLabel = DEVICE_LABELS[item.device] || item.device;
+          const targetState = item.action === "on";
+          console.log(`[Timer Engine] Timer expired for "${item.name || id}" -> Setting ${item.device} = ${targetState}`);
+
+          // 1. Execute device state update
+          await setDeviceState(item.device, targetState);
+
+          // 2. Mark completed in Firebase
+          await db.ref(`/home/schedules/${id}`).update({
+            status: "completed",
+            completedAt: now,
+            enabled: false,
+          });
+
+          // 3. Send Telegram alert & save alert log
+          if (item.notification !== false) {
+            const timeStr = nowIST();
+            const msg =
+              `<b>⏱️ IoTMesh — Timer Completed</b>\n` +
+              `Timer: <b>${item.name || "Countdown Timer"}</b>\n` +
+              `Device: <b>${deviceLabel}</b> turned <b>${targetState ? "ON 💡" : "OFF 🌑"}</b>\n` +
+              `Duration: <code>${item.durationMinutes || "—"} min</code>\n` +
+              `Time: <code>${timeStr}</code>`;
+
+            await saveAlertLog("TIMER", msg, "info", null);
+            const subs = await getSubscribers();
+            for (const subId of subs) {
+              await sendTelegram(subId, msg);
+              await new Promise((r) => setTimeout(r, 300));
+            }
+          }
+        } catch (err) {
+          console.error(`[Timer Engine Error] Error executing timer ${id}:`, err.message);
+        }
+      }
+    }
+
+    // ── 2. RECURRING OR ONE-TIME SCHEDULE EVALUATION ───────────────
+    if (item.type === "schedule" && item.enabled === true) {
+      if (!item.time) continue;
+
+      if (item.time === currentHHMM) {
+        let dayMatch = false;
+        if (item.specificDate) {
+          dayMatch = (item.specificDate === currentDateStr);
+        } else if (Array.isArray(item.days) && item.days.length > 0) {
+          dayMatch = item.days.includes(currentDayOfWeek);
+        } else if (item.repeatType === "everyday" || !item.repeatType) {
+          dayMatch = true;
+        } else if (item.repeatType === "weekdays") {
+          dayMatch = (currentDayOfWeek >= 1 && currentDayOfWeek <= 5);
+        } else if (item.repeatType === "weekends") {
+          dayMatch = (currentDayOfWeek === 0 || currentDayOfWeek === 6);
+        } else if (item.repeatType === "once") {
+          dayMatch = true;
+        }
+
+        if (dayMatch) {
+          const fireKey = `${id}_${currentDateStr}_${currentHHMM}`;
+          if (scheduleLastFired[id] !== fireKey) {
+            scheduleLastFired[id] = fireKey;
+
+            try {
+              const deviceLabel = DEVICE_LABELS[item.device] || item.device;
+              const targetState = item.action === "on";
+              console.log(`[Schedule Engine] Scheduled routine fired: "${item.name || id}" -> Setting ${item.device} = ${targetState}`);
+
+              // 1. Execute device state update
+              await setDeviceState(item.device, targetState);
+
+              // 2. Update lastRun in Firebase
+              const updates = {
+                lastRun: now,
+                lastRunKey: fireKey,
+              };
+              if (item.repeatType === "once" || item.specificDate) {
+                updates.enabled = false;
+                updates.status = "completed";
+              }
+              await db.ref(`/home/schedules/${id}`).update(updates);
+
+              // 3. Send Telegram notification & save alert log
+              if (item.notification !== false) {
+                const timeStr = nowIST();
+                const msg =
+                  `<b>⏰ IoTMesh — Scheduled Routine Executed</b>\n` +
+                  `Routine: <b>${item.name || "Schedule"}</b>\n` +
+                  `Device: <b>${deviceLabel}</b> set to <b>${targetState ? "ON 💡" : "OFF 🌑"}</b>\n` +
+                  `Time: <code>${item.time} IST (${timeStr})</code>`;
+
+                await saveAlertLog("SCHEDULE", msg, "info", null);
+                const subs = await getSubscribers();
+                for (const subId of subs) {
+                  await sendTelegram(subId, msg);
+                  await new Promise((r) => setTimeout(r, 300));
+                }
+              }
+            } catch (err) {
+              console.error(`[Schedule Engine Error] Error executing schedule ${id}:`, err.message);
+            }
+          }
+        }
+      }
     }
   }
 }
@@ -949,6 +1176,9 @@ app.listen(process.env.PORT || 3000, () => {
   watchBatteryAndPower();
   // Watch automation rules from Firebase and evaluate on sensor changes
   watchAutomationRules();
+  // Watch timers and schedules from Firebase and execute 24/7 on Render
+  watchTimersAndSchedules();
+  setInterval(checkTimersAndSchedules, 1000);
   // Watch security OTP requests
   watchSecurityOtp();
   setInterval(checkSpecialIgnition, 3000);
