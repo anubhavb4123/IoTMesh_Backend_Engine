@@ -298,10 +298,52 @@ const DEVICE_LABELS = {
   nightMode: "Night Mode",
 };
 
-async function setDeviceState(deviceKey, stateValue) {
-  const { path: targetPath, property } = getFirebaseControlTarget(deviceKey);
-  await db.ref(targetPath).update({ [property]: stateValue });
-  console.log(`[DeviceControl] Set ${deviceKey} (${targetPath}.${property}) -> ${stateValue}`);
+const SWITCH_COMMAND_TTL_MS = 15000;
+
+function switchChannel(deviceKey) {
+  if (!Object.prototype.hasOwnProperty.call(DEVICE_LABELS, deviceKey)) {
+    throw new Error("Unknown switch " + deviceKey);
+  }
+  const { path, property } = getFirebaseControlTarget(deviceKey);
+  const node = path.split("/").at(-2);
+  return { node, property };
+}
+
+function createDeviceCommand(deviceKey, value) {
+  const { node, property } = switchChannel(deviceKey);
+  const commandRef = db.ref(`/switchControl/${node}/commands/${property}`);
+  const issuedAt = Date.now();
+  return { id: commandRef.push().key, value, issuedAt, expiresAt: issuedAt + SWITCH_COMMAND_TTL_MS };
+}
+
+function confirmDeviceCommand(deviceKey, command, send) {
+  const { node, property } = switchChannel(deviceKey);
+  const ackRef = db.ref(`/switchControl/${node}/reports/${property}Ack`);
+  return new Promise((resolve, reject) => {
+    const finish = (error) => {
+      clearTimeout(timeout);
+      ackRef.off("value", onReport);
+      if (error) reject(error);
+      else resolve();
+    };
+    const onReport = (snapshot) => {
+      const ack = snapshot.val();
+      if (ack?.commandId !== command.id) return;
+      if (ack.outcome === "applied") finish();
+      if (ack.outcome === "rejected") finish(new Error("Device rejected the command"));
+    };
+    // Allow a resumed scheduler to read an acknowledgment already in Firebase.
+    const timeout = setTimeout(() => finish(new Error("No confirmation from device")),
+      Math.max(2000, command.expiresAt - Date.now()));
+    ackRef.on("value", onReport, finish);
+    if (send && command.expiresAt > Date.now()) {
+      db.ref(`/switchControl/${node}/commands/${property}`).set(command).catch(finish);
+    }
+  });
+}
+
+function setDeviceState(deviceKey, value) {
+  return confirmDeviceCommand(deviceKey, createDeviceCommand(deviceKey, value), true);
 }
 
 // ================================================================
@@ -311,6 +353,7 @@ async function setDeviceState(deviceKey, stateValue) {
 //  Runs server-side so automations work 24/7 without a browser.
 // ================================================================
 let automationRules = [];            // in-memory cache of rules
+const automationsInFlight = new Set();
 let lastAutomationActions = {};      // dedup: ruleId -> JSON of last-executed actions
 let latestSensorSnapshot = null;     // latest sensor data for evaluation
 
@@ -365,6 +408,7 @@ function evalCondition(condition, sensor) {
 // ── Evaluate all enabled rules and execute actions ───────────
 async function evaluateAutomations(sensor) {
   for (const rule of automationRules) {
+    if (automationsInFlight.has(rule.id)) continue;
     try {
       if (!rule.enabled) continue;
       if (!rule.conditions || rule.conditions.length === 0) continue;
@@ -374,14 +418,22 @@ async function evaluateAutomations(sensor) {
         const actionKey = JSON.stringify(rule.actions);
         if (lastAutomationActions[rule.id] === actionKey) continue;
 
+        automationsInFlight.add(rule.id);
+        lastAutomationActions[rule.id] = actionKey;
         const descList = [];
+        let allConfirmed = true;
         for (const a of rule.actions) {
           const val = (a.action === "on");
-          await setDeviceState(a.device, val);
           const devLabel = DEVICE_LABELS[a.device] || a.device;
-          descList.push(`${devLabel} → ${val ? "ON" : "OFF"}`);
+          try {
+            await setDeviceState(a.device, val);
+            descList.push(`${devLabel} ${val ? "ON" : "OFF"}`);
+          } catch (error) {
+            allConfirmed = false;
+            descList.push(`${devLabel}: no confirmation`);
+            console.warn("[Automations]", error.message);
+          }
         }
-        lastAutomationActions[rule.id] = actionKey;
         const actionDesc = descList.join(", ");
         console.log(`[Automations] Automation fired: "${rule.name || rule.id}" -> ${actionDesc}`);
         
@@ -392,7 +444,7 @@ async function evaluateAutomations(sensor) {
           `Rule: <b>${rule.name || "Unnamed"}</b>\n` +
           `Actions: <code>${actionDesc}</code>\n` +
           `Time: <code>${time}</code>`;
-        await saveAlertLog("AUTOMATION", msg, "info", null);
+        await saveAlertLog("AUTOMATION", msg, allConfirmed ? "info" : "warning", null);
         const subs = await getSubscribers();
         for (const id of subs) {
           await sendTelegram(id, msg);
@@ -406,6 +458,8 @@ async function evaluateAutomations(sensor) {
       }
     } catch (e) {
       console.error(`[Automations Error] Automation error for rule "${rule.name || rule.id}":`, e.message);
+    } finally {
+      automationsInFlight.delete(rule.id);
     }
   }
 }
@@ -417,7 +471,7 @@ async function evaluateAutomations(sensor) {
 //  Executes state changes and sends Telegram notifications.
 // ================================================================
 let activeSchedules = {};          // in-memory map: id -> scheduleItem
-let scheduleLastFired = {};        // dedup map: scheduleId -> string fireKey
+const schedulesInFlight = new Set();
 
 function watchTimersAndSchedules() {
   db.ref("/home/schedules").on("value", (snap) => {
@@ -436,130 +490,100 @@ function watchTimersAndSchedules() {
   console.log("[Scheduler] Watching /home/schedules");
 }
 
-async function checkTimersAndSchedules() {
-  const now = Date.now();
-  // Get current IST date & time components
-  const istDate = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
-  const currentHour = String(istDate.getHours()).padStart(2, "0");
-  const currentMinute = String(istDate.getMinutes()).padStart(2, "0");
-  const currentHHMM = `${currentHour}:${currentMinute}`;
-  const currentDayOfWeek = istDate.getDay(); // 0 = Sun, 1 = Mon ... 6 = Sat
-  const currentDateStr = `${istDate.getFullYear()}-${String(istDate.getMonth() + 1).padStart(2, "0")}-${String(istDate.getDate()).padStart(2, "0")}`;
+function dueScheduleKey(id, item, now) {
+  if (!item?.device || item.enabled === false) return null;
+  if (item.type === "timer") {
+    return item.status === "active" && item.targetTimestamp && now >= item.targetTimestamp
+      ? `timer_${item.targetTimestamp}` : null;
+  }
+  if (item.type !== "schedule" || item.enabled !== true || !item.time) return null;
 
-  for (const [id, item] of Object.entries(activeSchedules)) {
-    if (!item || !item.device) continue;
+  const istDate = new Date(new Date(now).toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
+  const hhmm = `${String(istDate.getHours()).padStart(2, "0")}:${String(istDate.getMinutes()).padStart(2, "0")}`;
+  if (item.time !== hhmm) return null;
+  const date = `${istDate.getFullYear()}-${String(istDate.getMonth() + 1).padStart(2, "0")}-${String(istDate.getDate()).padStart(2, "0")}`;
+  const weekday = istDate.getDay();
+  let dayMatches;
+  if (item.specificDate) dayMatches = item.specificDate === date;
+  else if (Array.isArray(item.days) && item.days.length) dayMatches = item.days.includes(weekday);
+  else if (item.repeatType === "weekdays") dayMatches = weekday >= 1 && weekday <= 5;
+  else if (item.repeatType === "weekends") dayMatches = weekday === 0 || weekday === 6;
+  else dayMatches = !item.repeatType || item.repeatType === "everyday" || item.repeatType === "once";
+  return dayMatches ? `${id}_${date}_${hhmm}` : null;
+}
 
-    // ── 1. COUNTDOWN TIMER EVALUATION ────────────────────────────
-    if (item.type === "timer" && item.status === "active" && item.enabled !== false) {
-      if (item.targetTimestamp && now >= item.targetTimestamp) {
-        try {
-          const deviceLabel = DEVICE_LABELS[item.device] || item.device;
-          const targetState = item.action === "on";
-          console.log(`[Timer Engine] Timer expired for "${item.name || id}" -> Setting ${item.device} = ${targetState}`);
+async function executeDueSchedule(id, item, key, now) {
+  const scheduleRef = db.ref(`/home/schedules/${id}`);
+  let run = item.pendingRun;
+  let send = false;
+  if (!run) {
+    run = {
+      key,
+      device: item.device,
+      command: createDeviceCommand(item.device, item.action === "on"),
+    };
+    const claim = await scheduleRef.transaction((current) => {
+      if (!current || current.pendingRun || current.lastRunKey === key ||
+          current.device !== item.device || current.action !== item.action ||
+          dueScheduleKey(id, current, now) !== key) return;
+      return { ...current, pendingRun: run };
+    });
+    if (!claim.committed) return;
+    send = true;
+  }
 
-          // 1. Execute device state update
-          await setDeviceState(item.device, targetState);
+  let confirmed = false;
+  try {
+    await confirmDeviceCommand(run.device, run.command, send);
+    confirmed = true;
+  } catch (error) {
+    console.warn(`[Scheduler] ${id}: ${error.message}`);
+  }
 
-          // 2. Mark completed in Firebase
-          await db.ref(`/home/schedules/${id}`).update({
-            status: "completed",
-            completedAt: now,
-            enabled: false,
-          });
-
-          // 3. Send Telegram alert & save alert log
-          if (item.notification !== false) {
-            const timeStr = nowIST();
-            const msg =
-              `<b>⏱️ IoTMesh — Timer Completed</b>\n` +
-              `Timer: <b>${item.name || "Countdown Timer"}</b>\n` +
-              `Device: <b>${deviceLabel}</b> turned <b>${targetState ? "ON 💡" : "OFF 🌑"}</b>\n` +
-              `Duration: <code>${item.durationMinutes || "—"} min</code>\n` +
-              `Time: <code>${timeStr}</code>`;
-
-            await saveAlertLog("TIMER", msg, "info", null);
-            const subs = await getSubscribers();
-            for (const subId of subs) {
-              await sendTelegram(subId, msg);
-              await new Promise((r) => setTimeout(r, 300));
-            }
-          }
-        } catch (err) {
-          console.error(`[Timer Engine Error] Error executing timer ${id}:`, err.message);
-        }
-      }
+  const completion = await scheduleRef.transaction((current) => {
+    if (current?.pendingRun?.command?.id !== run.command.id) return;
+    const { pendingRun, ...next } = current;
+    if (next.enabled === false || next.status === "cancelled") return next;
+    next.lastRun = Date.now();
+    next.lastRunKey = run.key;
+    next.lastRunResult = confirmed ? "confirmed" : "unconfirmed";
+    if (next.type === "timer" || next.repeatType === "once" || next.specificDate) {
+      next.status = confirmed ? "completed" : "unconfirmed";
+      next.enabled = false;
+      if (confirmed) next.completedAt = next.lastRun;
     }
+    return next;
+  });
 
-    // ── 2. RECURRING OR ONE-TIME SCHEDULE EVALUATION ───────────────
-    if (item.type === "schedule" && item.enabled === true) {
-      if (!item.time) continue;
-
-      if (item.time === currentHHMM) {
-        let dayMatch = false;
-        if (item.specificDate) {
-          dayMatch = (item.specificDate === currentDateStr);
-        } else if (Array.isArray(item.days) && item.days.length > 0) {
-          dayMatch = item.days.includes(currentDayOfWeek);
-        } else if (item.repeatType === "everyday" || !item.repeatType) {
-          dayMatch = true;
-        } else if (item.repeatType === "weekdays") {
-          dayMatch = (currentDayOfWeek >= 1 && currentDayOfWeek <= 5);
-        } else if (item.repeatType === "weekends") {
-          dayMatch = (currentDayOfWeek === 0 || currentDayOfWeek === 6);
-        } else if (item.repeatType === "once") {
-          dayMatch = true;
-        }
-
-        if (dayMatch) {
-          const fireKey = `${id}_${currentDateStr}_${currentHHMM}`;
-          if (scheduleLastFired[id] !== fireKey) {
-            scheduleLastFired[id] = fireKey;
-
-            try {
-              const deviceLabel = DEVICE_LABELS[item.device] || item.device;
-              const targetState = item.action === "on";
-              console.log(`[Schedule Engine] Scheduled routine fired: "${item.name || id}" -> Setting ${item.device} = ${targetState}`);
-
-              // 1. Execute device state update
-              await setDeviceState(item.device, targetState);
-
-              // 2. Update lastRun in Firebase
-              const updates = {
-                lastRun: now,
-                lastRunKey: fireKey,
-              };
-              if (item.repeatType === "once" || item.specificDate) {
-                updates.enabled = false;
-                updates.status = "completed";
-              }
-              await db.ref(`/home/schedules/${id}`).update(updates);
-
-              // 3. Send Telegram notification & save alert log
-              if (item.notification !== false) {
-                const timeStr = nowIST();
-                const msg =
-                  `<b>⏰ IoTMesh — Scheduled Routine Executed</b>\n` +
-                  `Routine: <b>${item.name || "Schedule"}</b>\n` +
-                  `Device: <b>${deviceLabel}</b> set to <b>${targetState ? "ON 💡" : "OFF 🌑"}</b>\n` +
-                  `Time: <code>${item.time} IST (${timeStr})</code>`;
-
-                await saveAlertLog("SCHEDULE", msg, "info", null);
-                const subs = await getSubscribers();
-                for (const subId of subs) {
-                  await sendTelegram(subId, msg);
-                  await new Promise((r) => setTimeout(r, 300));
-                }
-              }
-            } catch (err) {
-              console.error(`[Schedule Engine Error] Error executing schedule ${id}:`, err.message);
-            }
-          }
-        }
-      }
-    }
+  if (!completion.committed) return;
+  const final = completion.snapshot.val();
+  if (final.lastRunKey !== run.key || final.notification === false) return;
+  const isTimer = final.type === "timer";
+  const kind = isTimer ? "Timer" : "Scheduled routine";
+  const label = DEVICE_LABELS[run.device] || run.device;
+  const requested = run.command.value ? "ON" : "OFF";
+  const result = confirmed ? `${label} confirmed ${requested}` : `${label} did not confirm ${requested}`;
+  const msg = `<b>IoTMesh · ${kind} ${confirmed ? "confirmed" : "unconfirmed"}</b>\n${final.name || id}\n${result}\n${nowIST()}`;
+  await saveAlertLog(isTimer ? "TIMER" : "SCHEDULE", msg, confirmed ? "info" : "warning", null);
+  for (const subscriber of await getSubscribers()) {
+    await sendTelegram(subscriber, msg);
+    await new Promise((resolve) => setTimeout(resolve, 300));
   }
 }
-// ── Watch Firebase flags ──────────────────────────────────────
+
+function checkTimersAndSchedules() {
+  const now = Date.now();
+  for (const [id, item] of Object.entries(activeSchedules)) {
+    if (!item || schedulesInFlight.has(id)) continue;
+    const key = dueScheduleKey(id, item, now);
+    if (!item.pendingRun && (!key || item.lastRunKey === key)) continue;
+    schedulesInFlight.add(id);
+    executeDueSchedule(id, item, key, now)
+      .catch((error) => console.error(`[Scheduler] ${id}: ${error.message}`))
+      .finally(() => schedulesInFlight.delete(id));
+  }
+}
+
 function watchAlerts() {
   const ref = db.ref("/home/alerts/flags");
   const handle = async (snap) => {
