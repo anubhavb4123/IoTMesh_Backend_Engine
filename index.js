@@ -12,11 +12,19 @@ const express = require("express");
 const cors    = require("cors");
 const multer  = require("multer");
 const path    = require("path");
+const { parseVoiceCommand } = require("./voiceCommands");
 
 // ── Config (Render env vars) ──────────────────────────────────
 const TELEGRAM_TOKEN = process.env.TELEGRAM_TOKEN;
 const FIREBASE_URL = process.env.FIREBASE_URL;
 const SERVICE_ACCOUNT = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT || "{}");
+
+// ── IoTMesh CR / Voice STT config (Render env vars) ───────────
+const STT_API_KEY   = process.env.STT_API_KEY || "";
+const STT_API_URL   = process.env.STT_API_URL || "https://api.groq.com/openai/v1/audio/transcriptions";
+const STT_MODEL     = process.env.STT_MODEL   || "whisper-large-v3-turbo";
+const ROBOT_API_KEY = process.env.ROBOT_API_KEY || "";
+const WLED_URL      = process.env.WLED_URL || "http://192.168.29.40";
 
 // ── OTA / GitHub config (Render env vars) ────────────────────
 // GITHUB_TOKEN   — PAT with `repo` scope
@@ -309,11 +317,16 @@ function switchChannel(deviceKey) {
   return { node, property };
 }
 
-function createDeviceCommand(deviceKey, value) {
+function createDeviceCommand(deviceKey, value, speed) {
   const { node, property } = switchChannel(deviceKey);
   const commandRef = db.ref(`/switchControl/${node}/commands/${property}`);
   const issuedAt = Date.now();
-  return { id: commandRef.push().key, value, issuedAt, expiresAt: issuedAt + SWITCH_COMMAND_TTL_MS };
+  const cmd = { id: commandRef.push().key, value: Boolean(value), issuedAt, expiresAt: issuedAt + SWITCH_COMMAND_TTL_MS };
+  if (property === "fan" && typeof speed === "number" && Number.isInteger(speed) && speed >= 0 && speed <= 5) {
+    cmd.speed = speed;
+    cmd.value = speed > 0;
+  }
+  return cmd;
 }
 
 function confirmDeviceCommand(deviceKey, command, send) {
@@ -342,8 +355,88 @@ function confirmDeviceCommand(deviceKey, command, send) {
   });
 }
 
-function setDeviceState(deviceKey, value) {
-  return confirmDeviceCommand(deviceKey, createDeviceCommand(deviceKey, value), true);
+function setDeviceState(deviceKey, value, speed) {
+  return confirmDeviceCommand(deviceKey, createDeviceCommand(deviceKey, value, speed), true);
+}
+
+// ── Execute parsed voice intent across IoTMesh devices ────────
+async function executeParsedVoiceIntent(parsed, source = "robot") {
+  const switchResults = [];
+  if (parsed.matched && !parsed.blocked && Array.isArray(parsed.switches) && parsed.switches.length > 0) {
+    await Promise.all(parsed.switches.map(async (sw) => {
+      try {
+        await setDeviceState(sw.device, sw.value, sw.speed);
+        switchResults.push({ device: sw.device, value: sw.value, ok: true });
+      } catch (err) {
+        switchResults.push({ device: sw.device, value: sw.value, ok: false, error: err.message });
+      }
+    }));
+  }
+
+  // Persist last voice command for dashboard visibility
+  try {
+    await db.ref("/home/robot/cr/lastVoice").set({
+      source,
+      transcript: parsed.transcript,
+      label: parsed.label,
+      reply: parsed.reply,
+      matched: parsed.matched,
+      blocked: parsed.blocked,
+      mood: parsed.mood,
+      timestamp: Date.now(),
+    });
+  } catch (e) {
+    console.warn("[VOICE] Failed to save lastVoice:", e.message);
+  }
+
+  const allSwitchesOk = switchResults.every((r) => r.ok);
+  const ok = parsed.matched && !parsed.blocked && allSwitchesOk;
+  let reply = parsed.reply;
+  if (switchResults.length > 0 && !allSwitchesOk) {
+    const failedCount = switchResults.filter((r) => !r.ok).length;
+    reply = `${parsed.label} (${failedCount} unconf)`;
+  }
+
+  return {
+    ok,
+    matched: parsed.matched,
+    blocked: parsed.blocked,
+    transcript: parsed.transcript,
+    label: parsed.label,
+    reply,
+    mood: parsed.blocked ? "angry" : (ok ? parsed.mood : (switchResults.length > 0 ? "warning" : parsed.mood)),
+    switchResults,
+    robotAction: parsed.robotAction || null,
+    localActions: parsed.localActions || [],
+  };
+}
+
+// ── Speech-to-Text via OpenAI-compatible Whisper API ──────────
+async function transcribeWavBuffer(wavBuffer) {
+  if (!STT_API_KEY) {
+    const err = new Error("STT_API_KEY is not configured on backend");
+    err.status = 503;
+    throw err;
+  }
+  const form = new FormData();
+  form.append("file", new Blob([wavBuffer], { type: "audio/wav" }), "command.wav");
+  form.append("model", STT_MODEL);
+  form.append("language", "en");
+  form.append("response_format", "json");
+
+  const resp = await fetch(STT_API_URL, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${STT_API_KEY}` },
+    body: form,
+  });
+  if (!resp.ok) {
+    const detail = await resp.text();
+    const err = new Error(`STT HTTP ${resp.status}: ${detail.slice(0, 160)}`);
+    err.status = 502;
+    throw err;
+  }
+  const data = await resp.json();
+  return String(data.text || "").trim();
 }
 
 // ================================================================
@@ -768,58 +861,33 @@ function nowIST() {
     timeZone: "Asia/Kolkata",
   });
 }
-// ── Voice command map ─────────────────────────────────────────
-// match  : regex tested against trimmed, whitespace-normalised text (case-insensitive)
-// label  : human-readable name used in logs
-// handler: async (chatId) => void  — writes to Firebase + sends confirmation
-//
-// To add a new device, append another entry here — nothing else changes.
-const VOICE_COMMANDS = [
-  {
-    match: /^lobby\s+light\s+on$/i,
-    label: "Lobby Light ON",
-    handler: async (chatId) => {
-      await db.ref("/home/room1/lights/lobby").set(1);
-      console.log(`[VOICE] Lobby light -> ON (src: ${chatId})`);
-      await sendTelegram(
-        chatId,
-        `<b>💡 IoTMesh — Voice Control</b>\n` +
-        `Lobby light turned <b>ON 💡</b>\n` +
-        `Time: <code>${nowIST()}</code>`
-      );
-    },
-  },
-  {
-    match: /^lobby\s+light\s+off$/i,
-    label: "Lobby Light OFF",
-    handler: async (chatId) => {
-      await db.ref("/home/room1/lights/lobby").set(0);
-      console.log(`[VOICE] Lobby light -> OFF (src: ${chatId})`);
-      await sendTelegram(
-        chatId,
-        `<b>💡 IoTMesh — Voice Control</b>\n` +
-        `Lobby light turned <b>OFF 🌑</b>\n` +
-        `Time: <code>${nowIST()}</code>`
-      );
-    },
-  },
-];
-// ── Process one incoming message ──────────────────────────────
+// Voice intents are handled by the shared parser in ./voiceCommands.js
+// ── Process one incoming message (uses shared voiceCommands parser) ──
 async function processVoiceCommand(chatId, senderName, text) {
-  // Normalise: trim edges + collapse internal whitespace
   const normalized = text.trim().replace(/\s+/g, " ");
-  const entry = VOICE_COMMANDS.find((c) => c.match.test(normalized));
-  if (!entry) {
-    // Not a recognised voice command — log and move on, no reply
+  const parsed = parseVoiceCommand(normalized, { wledBaseUrl: WLED_URL });
+  if (!parsed.matched) {
     console.log(`[VOICE] No match from ${senderName} (${chatId}): "${normalized}"`);
     return;
   }
-  console.log(`[VOICE] Matched: "${entry.label}" - from ${senderName} (${chatId})`);
+  console.log(`[VOICE] Matched: "${parsed.label}" - from ${senderName} (${chatId})`);
   try {
-    await entry.handler(chatId);
+    const outcome = await executeParsedVoiceIntent(parsed, `telegram:${senderName}`);
+    if (parsed.robotAction) {
+      await db.ref("/home/robot/cr/commands/pending").set({
+        id: db.ref("/home/robot/cr/commands").push().key,
+        ...parsed.robotAction,
+        createdAt: Date.now(),
+      });
+    }
+    const statusLine = outcome.ok ? `<b>${outcome.reply}</b>` : `⚠️ ${outcome.reply}`;
+    await sendTelegram(
+      chatId,
+      `<b>🤖 IoTMesh — Voice Control</b>\n${statusLine}\nTime: <code>${nowIST()}</code>`
+    );
   } catch (e) {
-    console.error(`[VOICE Error] Handler error for "${entry.label}": ${e.message}`);
-    await sendTelegram(chatId, `❌ Failed to execute: <b>${entry.label}</b>. Please try again.`);
+    console.error(`[VOICE Error] Handler error for "${parsed.label}": ${e.message}`);
+    await sendTelegram(chatId, `❌ Failed to execute: <b>${parsed.label}</b>. Please try again.`);
   }
 }
 // -- Long-polling loop -------------------------------------------
@@ -1176,6 +1244,117 @@ app.post("/api/firmware/upload", upload.single("file"), async (req, res) => {
     notes: cleanNotes, uploadedAt, historyId: historyId || null,
   });
 });
+// ── Auth helper for ESP32 robot endpoints ─────────────────────
+function checkRobotKey(req, res, next) {
+  if (!ROBOT_API_KEY) return next();
+  const supplied = req.header("x-robot-key") || "";
+  if (supplied !== ROBOT_API_KEY) {
+    return res.status(401).json({ ok: false, error: "Invalid robot key" });
+  }
+  return next();
+}
+
+// Allow /api/voice/text from robot (X-Robot-Key) or signed-in Firebase web user (Bearer token)
+async function checkVoiceTextAuth(req, res, next) {
+  if (!ROBOT_API_KEY) return next();
+  if (req.header("x-robot-key") === ROBOT_API_KEY) return next();
+  const authHeader = req.header("authorization") || "";
+  if (authHeader.startsWith("Bearer ")) {
+    try {
+      await admin.auth().verifyIdToken(authHeader.slice(7));
+      return next();
+    } catch {
+      return res.status(401).json({ ok: false, error: "Invalid auth token" });
+    }
+  }
+  return res.status(401).json({ ok: false, error: "Unauthorized" });
+}
+
+// POST /api/voice/command — raw WAV audio from ESP32 INMP441 -> STT -> IoTMesh control
+app.post(
+  "/api/voice/command",
+  checkRobotKey,
+  express.raw({ type: ["audio/wav", "application/octet-stream"], limit: "2mb" }),
+  async (req, res) => {
+    try {
+      if (!Buffer.isBuffer(req.body) || req.body.length < 100) {
+        return res.status(400).json({ ok: false, error: "Empty audio payload" });
+      }
+      const transcript = await transcribeWavBuffer(req.body);
+      const parsed = parseVoiceCommand(transcript, { wledBaseUrl: WLED_URL });
+      const outcome = await executeParsedVoiceIntent(parsed, req.header("x-robot-id") || "cr");
+      return res.json(outcome);
+    } catch (err) {
+      console.error("[VOICE API]", err.message);
+      return res.status(err.status || 500).json({ ok: false, error: err.message, mood: "warning" });
+    }
+  }
+);
+
+// POST /api/voice/text — typed or simulated voice command (testing + dashboard)
+app.post("/api/voice/text", checkVoiceTextAuth, async (req, res) => {
+  try {
+    const text = String(req.body?.text || "").trim();
+    const source = String(req.body?.source || "api").slice(0, 40);
+    if (!text) return res.status(400).json({ ok: false, error: "Missing text" });
+    const parsed = parseVoiceCommand(text, { wledBaseUrl: WLED_URL });
+    const outcome = await executeParsedVoiceIntent(parsed, source);
+    // If triggered from dashboard/API (not robot itself), queue robotAction for robot poll pickup
+    if (outcome.robotAction && !source.startsWith("robot")) {
+      await db.ref("/home/robot/cr/commands/pending").set({
+        id: db.ref("/home/robot/cr/commands").push().key,
+        ...outcome.robotAction,
+        createdAt: Date.now(),
+      });
+    }
+    return res.json(outcome);
+  } catch (err) {
+    console.error("[VOICE TEXT API]", err.message);
+    return res.status(500).json({ ok: false, error: err.message, mood: "warning" });
+  }
+});
+
+// POST /api/robot/cr/telemetry — ESP32 robot heartbeat + pops pending command atomically
+app.post("/api/robot/cr/telemetry", checkRobotKey, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const now = Date.now();
+    await db.ref("/home/robot/cr/status").set({
+      online: true,
+      id: String(body.id || "cr"),
+      fw: String(body.fw || ""),
+      mode: String(body.mode || "idle"),
+      move: String(body.move || "stop"),
+      mood: String(body.mood || "normal"),
+      ip: String(body.ip || ""),
+      rssi: Number.isFinite(Number(body.rssi)) ? Number(body.rssi) : null,
+      uptime: Number.isFinite(Number(body.uptime)) ? Number(body.uptime) : 0,
+      freeHeap: Number.isFinite(Number(body.freeHeap)) ? Number(body.freeHeap) : 0,
+      frontObstacle: Boolean(body.frontObstacle),
+      backObstacle: Boolean(body.backObstacle),
+      edgeDetected: Boolean(body.edgeDetected),
+      lastTranscript: String(body.lastTranscript || ""),
+      lastReply: String(body.lastReply || ""),
+      serverTimestamp: admin.database.ServerValue.TIMESTAMP,
+      lastSeenEpoch: Math.floor(now / 1000),
+    });
+
+    // Atomically dequeue one pending command for the robot
+    let captured = null;
+    const pendingRef = db.ref("/home/robot/cr/commands/pending");
+    const tx = await pendingRef.transaction((current) => {
+      captured = current || null;
+      return current ? null : current;
+    });
+    const command = tx.committed ? captured : null;
+
+    return res.json({ ok: true, command });
+  } catch (err) {
+    console.error("[Robot Telemetry]", err.message);
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
 // Global multer error handler
 app.use((err, _req, res, _next) => {
   console.error("[Server Error]", err.message);
